@@ -21,7 +21,9 @@ The script also accepts Swift Testing filters. For example, `bash app/test.sh --
 
 ## Open a pull request
 
-1. Fork the repository and make your change on a branch in your fork. The filesystem and archive code lives in `app/Sources/ExplorerCore`, and the native interface lives in `app/Sources/ExplorerApp`. Each has a matching test target. See the [source map](docs/ARCHITECTURE.md) for individual components.
+The filesystem and archive code lives in `app/Sources/ExplorerCore`, and the native interface lives in `app/Sources/ExplorerApp`. Each has a matching test target. See the [source map](docs/ARCHITECTURE.md) for individual components.
+
+1. Start a topic branch from the current `main` of [Elis-Org/orchard-explorer](https://github.com/Elis-Org/orchard-explorer). Contributors with write access can push the branch to this repository. Other contributors can push it to their fork.
 2. Run the tests affected by your change. Use disposable files for tests that rename, overwrite, or remove data.
 3. Open a pull request against `main` for review by the project’s code owner, `@EliPulsifer`. Describe the behavior change, the checks you ran, and anything you could not verify.
 
