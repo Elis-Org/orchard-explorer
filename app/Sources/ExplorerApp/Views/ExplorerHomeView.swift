@@ -116,8 +116,18 @@ struct ExplorerHomeView: View {
             .map { HomeResultRow(recent: $0) }
         let unsettled = rows.isEmpty && recent.entries.isEmpty
             && (recent.systemStatus == .loading || recent.systemStatus == .unavailable)
-        let delivery = RecentDelivery(scope: scope, rows: unsettled ? nil : rows)
-        let displayed = delivery.rows ?? (store.activeTab.homeResults.scope == scope ? store.activeTab.homeResults.rows : [])
+        let delivery: RecentDelivery
+        let displayed: [HomeResultRow]
+        if unsettled {
+            let cached = store.activeTab.homeResults.scope == scope ? store.activeTab.homeResults.rows : []
+            // A pending or failed index query cannot revoke an unrelated cached row.
+            // An explicit dismissal still applies to that exact prior use in every tab.
+            displayed = cached.filter { $0.recent.map(recent.isSuppressed) != true }
+            delivery = RecentDelivery(scope: scope, rows: displayed.count == cached.count ? nil : displayed)
+        } else {
+            displayed = rows
+            delivery = RecentDelivery(scope: scope, rows: rows)
+        }
         return VStack(alignment: .leading, spacing: 3.pt) {
             if displayed.isEmpty && recent.systemStatus == .loading {
                 ProgressView("Loading recent files…").controlSize(.small)

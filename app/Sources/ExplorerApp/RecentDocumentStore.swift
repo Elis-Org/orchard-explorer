@@ -111,7 +111,8 @@ final class RecentDocumentStore: ObservableObject {
         let removed = defaults?.data(forKey: Self.suppressionKey).flatMap {
             try? JSONDecoder().decode([Suppression].self, from: $0)
         } ?? []
-        for item in removed.sorted(by: { $0.through > $1.through }).prefix(Self.limit) where suppressions[item.pathKey] == nil {
+        for item in removed {
+            if let existing = suppressions[item.pathKey], existing.through >= item.through { continue }
             suppressions[item.pathKey] = item
         }
     }
@@ -182,7 +183,6 @@ final class RecentDocumentStore: ObservableObject {
 
     private func commitRemovals(_ documents: [RecentDocument], includingIndexedIdentity: Bool) {
         let now = Date()
-        var removedKeys = Set<String>()
         for document in documents {
             let pathKey = Self.pathKey(document.id)
             let observed = indexed[document.id]
@@ -193,15 +193,6 @@ final class RecentDocumentStore: ObservableObject {
                 if !identities.contains(indexedIdentity) { identities.append(indexedIdentity) }
             }
             suppressions[pathKey] = Suppression(pathKey: pathKey, identities: identities, through: cutoff)
-            removedKeys.insert(pathKey)
-        }
-        // An old indexed use can have a future timestamp. Keep this
-        // removal intact when choosing which older suppressions to discard.
-        let excess = suppressions.count - Self.limit
-        if excess > 0 {
-            let older = suppressions.values.filter { !removedKeys.contains($0.pathKey) }
-                .sorted { ($0.through, $0.pathKey) < ($1.through, $1.pathKey) }
-            for entry in older.prefix(excess) { suppressions.removeValue(forKey: entry.pathKey) }
         }
         let ids = Set(documents.map(\.id))
         accepted.removeAll { ids.contains($0.id) }
@@ -225,7 +216,7 @@ final class RecentDocumentStore: ObservableObject {
         rebuild()
     }
 
-    private func isSuppressed(_ entry: RecentDocument) -> Bool {
+    func isSuppressed(_ entry: RecentDocument) -> Bool {
         guard !suppressions.isEmpty, let removed = suppressions[Self.pathKey(entry.id)] else { return false }
         let identity = RecentIdentity(entry)
         return entry.openedAt <= removed.through && removed.identities.contains { $0.matchesSuppression(identity) }
@@ -278,7 +269,7 @@ final class RecentDocumentStore: ObservableObject {
         let generation = UUID()
         queryGeneration = generation
         systemStatus = .loading
-        let stream = systemSnapshots(suppressions.count)
+        let stream = systemSnapshots(min(suppressions.count, Self.limit))
         queryTask = Task { [weak self] in
             do {
                 for try await values in stream {

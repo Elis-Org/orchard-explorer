@@ -176,8 +176,62 @@ struct SystemRecentTests {
             candidate.replaceSystemRecents(snapshot)
             #expect(selected.allSatisfy { !candidate.contains($0) })
             #expect(candidate.contains(survivor))
-            #expect(olderRemovals.filter { candidate.contains($0) }.count == selected.count)
+            #expect(olderRemovals.allSatisfy { !candidate.contains($0) })
         }
+    }
+
+    @Test func finalThreeDismissalsKeepLegacyHistoryEmptyUntilOneDocumentReopens() throws {
+        struct V1Identity: Encodable {
+            let physical: LocalFileIdentity
+            let volume: UUID?
+        }
+        struct V1Suppression: Encodable {
+            let pathKey: String
+            let identities: [V1Identity]
+            let through: Date
+            init(_ item: RecentDocument, through: Date) {
+                pathKey = RecentDocumentStore.pathKey(item.id)
+                identities = [V1Identity(physical: item.identity, volume: item.volumeUUID)]
+                self.through = through
+            }
+        }
+
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now = Date(), priorUse = now.addingTimeInterval(-3_600)
+        let previous = (0..<100).map { document("Prior-\($0).txt", inode: UInt64($0 + 1), used: priorUse) }
+        let finalThree = (0..<3).map { document("Final-\($0).txt", inode: UInt64($0 + 101), used: priorUse) }
+        let snapshot = previous + finalThree
+        var legacy = previous.map { V1Suppression($0, through: now) }
+        // An older duplicate can be stored on either side of its current marker.
+        let earlier = priorUse.addingTimeInterval(-60)
+        legacy.insert(V1Suppression(previous[0], through: earlier), at: 0)
+        legacy.append(V1Suppression(previous[1], through: earlier))
+        defaults.set(try JSONEncoder().encode(legacy), forKey: "nativeExplorer.suppressedRecents.v1")
+
+        let current = RecentDocumentStore(defaults: defaults)
+        current.replaceSystemRecents(snapshot)
+        try #require(current.entries == finalThree)
+        #expect(current.remove(finalThree))
+        let relaunched = RecentDocumentStore(defaults: defaults)
+        for store in [current, relaunched] {
+            store.replaceSystemRecents(snapshot)
+            #expect(store.entries.isEmpty)
+        }
+
+        let reopened = finalThree[1]
+        relaunched.record([reopened], excluding: [reopened.url])
+        relaunched.replaceSystemRecents(snapshot)
+        #expect(relaunched.entries.isEmpty)
+        relaunched.record([reopened], excluding: [])
+        let afterOpen = RecentDocumentStore(defaults: defaults)
+        afterOpen.replaceSystemRecents(snapshot)
+        try #require(afterOpen.entries.map(\.id) == [reopened.id])
+        afterOpen.remove(reopened)
+        let afterRemoval = RecentDocumentStore(defaults: defaults)
+        afterRemoval.replaceSystemRecents(snapshot)
+        #expect(afterRemoval.entries.isEmpty)
     }
 
     @Test func suppressionSurvivesRepeatedSnapshotsButAllowsAnIndependentFileAtTheSamePath() throws {
