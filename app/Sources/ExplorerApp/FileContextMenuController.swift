@@ -310,10 +310,14 @@ final class FileContextMenuController: NSObject {
         menu.addItem(.separator())
 
         // Body (EV-0271 / EV-0394 / EV-0397 order).
-        add(menu, "Open", .open, action: #selector(openSelection(_:)), enabled: { store in
-            if let home { return store.isCommandIdle && home.rowIdentity(in: store) != nil }
-            return store.canOpenSelection
+        let open = add(menu, "Open", .open, action: #selector(openSelection(_:)), enabled: { store in
+            guard let home else { return store.canOpenSelection }
+            if home.selection.selectedUniqueCount == 1 { return store.isCommandIdle && home.rowIdentity(in: store) != nil }
+            return store.homeOpenItems(for: home) != nil
         }, image: openArtwork(for: single))
+        if let home, home.selection.selectedUniqueCount > 1, store.isCommandIdle, !open.isEnabled {
+            open.toolTip = "The full selection could not be verified for opening. Open the items individually."
+        }
         if let folder = singleBrowsable {
             add(menu, "Open in New Tab", .openInNewTab, action: #selector(openInNewTab(_:)),
                 enabled: { Self.singleItem(in: $0).flatMap { FileActivationTarget($0).browsingURL } != nil
@@ -514,12 +518,14 @@ final class FileContextMenuController: NSObject {
     }
 
     @objc private func openSelection(_ sender: NSMenuItem) {
-        if !invokeHomeRow(.open, from: sender) { store?.openSelection() }
+        if let home = homeOrigin(of: sender), home.selection.selectedUniqueCount > 1 {
+            store?.openHomeSelection(home)
+        } else if !invokeHomeRow(.open, from: sender) { store?.openSelection() }
     }
 
     @objc private func removeFromRecent(_ sender: NSMenuItem) {
-        guard let store, let home = homeOrigin(of: sender), home.matches(store), let row = home.clicked?.row else { return }
-        store.removeHomeRecent(row, in: home.selection.scope)
+        guard let home = homeOrigin(of: sender) else { return }
+        store?.removeHomeRecents(from: home)
     }
     @objc private func downloadSelection() { store?.downloadSelection() }
     @objc private func keepOnDevice() { store?.performOneDriveRetention(.keep) }

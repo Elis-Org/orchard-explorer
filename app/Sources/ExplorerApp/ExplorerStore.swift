@@ -1682,13 +1682,26 @@ final class ExplorerStore: ObservableObject {
         let items = selectedItemsInOrder
         if items.count == 1 { activate(items[0]); return }
         if items.contains(where: { ArchiveLocation(url: $0.url) != nil }) { openArchiveSelection(items); return }
+        openPhysicalSelection(items, origin: routingOrigin) { store in
+            store.canOpenSelection && Self.sameEntries(store.selectedItemsInOrder, items)
+        }
+    }
+
+    func openHomeSelection(_ home: HomeFileMenuOrigin) {
+        guard let items = homeOpenItems(for: home) else { return }
+        openPhysicalSelection(items, origin: selectedRoutingOrigin) { store in
+            home.matches(store) && store.isCommandIdle
+        }
+    }
+
+    private func openPhysicalSelection(_ items: [FileItem], origin: RoutingOrigin,
+                                       stillEnabled: @escaping @MainActor (ExplorerStore) -> Bool) {
         address.cancelPendingSubmission()
         let files = items.filter { item in
             if case .ordinaryFile = FileActivationTarget(item) { return true }
             return false
         }
-        routeAfterRevalidation(items, stillEnabled: { $0.canOpenSelection && Self.sameEntries($0.selectedItemsInOrder, items) },
-                               prepare: {
+        routeAfterRevalidation(items, origin: origin, stillEnabled: stillEnabled, prepare: {
             var documents: [RecentDocument] = []
             for item in files {
                 if let document = await RecentDocument.validated(item) { documents.append(document) }
@@ -1806,7 +1819,12 @@ final class ExplorerStore: ObservableObject {
     }
 
     private func verifiedHomeRoutingItems(_ items: [FileItem], origin: HomeOperationOrigin) async -> Bool {
-        guard let entries = try? await verifiedHomeOperationEntries(for: origin) else { return false }
+        // A multi-open needs proven paths and identities but has no transfer
+        // conflict when both a directory and its child are selected.
+        let entries: [TransferEntry]?
+        if items.count > 1 { entries = try? await verifiedHomeDestinationEntries(for: origin) }
+        else { entries = try? await verifiedHomeOperationEntries(for: origin) }
+        guard let entries else { return false }
         return Self.sameEntries(entries.map(\.item), items) && isHomeOperationOriginCurrent(origin)
     }
 
@@ -1830,17 +1848,18 @@ final class ExplorerStore: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             var changed: [String] = []
-            if let home = origin.home {
-                guard await self.verifiedHomeRoutingItems(items, origin: home) else {
-                    self.operationNotice = refusalPrefix + Self.staleRoutingNotice
-                    return
-                }
-            } else {
+            if origin.home == nil {
                 for item in items where !(await self.validateNavigationItem(item)) { changed.append(item.name) }
             }
             guard changed.isEmpty else { self.operationNotice = refusalPrefix + Self.changedNotice(changed); return }
             let epoch = self.contextMenuLoadGeneration
             let prepared = await prepare()
+            // Home Recent may represent a linked document. Verify its followed
+            // identity and its entry again after the asynchronous history sample.
+            if let home = origin.home, !(await self.verifiedHomeRoutingItems(items, origin: home)) {
+                self.operationNotice = refusalPrefix + Self.staleRoutingNotice
+                return
+            }
             guard self.routingOriginIsCurrent(origin), self.contextMenuLoadGeneration == epoch, stillEnabled(self) else {
                 self.operationNotice = refusalPrefix + Self.staleRoutingNotice
                 return
