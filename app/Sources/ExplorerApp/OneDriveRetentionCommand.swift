@@ -17,6 +17,34 @@ struct DeferredOneDriveRemoval {
     }
 }
 
+enum OneDriveRetentionAvailability: Equatable {
+    case available(yieldingPreview: UUID?)
+    case busy, syncUnknown, currentAction, downloading, preparingPreview, otherPreview, releasingContent
+
+    var isEnabled: Bool {
+        if case .available = self { return true }
+        return false
+    }
+    var shouldRetryInMenu: Bool {
+        switch self {
+        case .busy, .syncUnknown, .preparingPreview, .releasingContent: return true
+        default: return false
+        }
+    }
+    var disabledReason: String? {
+        switch self {
+        case .available: return nil
+        case .busy: return "A OneDrive command is still running."
+        case .syncUnknown: return "OneDrive’s running state could not be verified. Try again, or manage this file in Finder."
+        case .currentAction: return "Finish the current action first."
+        case .downloading: return "Wait for the download to finish."
+        case .preparingPreview: return "Wait for Preview to finish preparing this file."
+        case .otherPreview: return "Close the Preview of this file in the other window."
+        case .releasingContent: return "Wait for Preview or Download to release this file."
+        }
+    }
+}
+
 @MainActor
 final class OneDriveRetentionCommand {
     let id = UUID()
@@ -26,6 +54,9 @@ final class OneDriveRetentionCommand {
     let control = TransferControl()
     var task: Task<Void, Never>?
     var statusToken: OneDriveStatusRequestToken?
+    var startedProvider = false
+    var cancellationNotice: String { startedProvider ? Self.stoppedNotice : Self.notSubmittedNotice }
+    static let notSubmittedNotice = "Stopped before submitting a OneDrive retention change."
 
     init(action: OneDriveRetentionAction, entry: ItemOperationEntry, origin: CloudContentOrigin) {
         self.action = action; self.entry = entry; self.origin = origin
@@ -84,19 +115,33 @@ final class OneDriveRetentionActivity {
     }
     var isBusy: Bool { reservation != nil }
     func blocks(_ target: PhysicalContentTarget) -> Bool { reservation?.target.conflicts(with: target) == true }
-    func hasContentUse(of target: PhysicalContentTarget) -> Bool {
-        PhysicalContentUse.shared.isInUse(of: target)
-            || observers.contains { $0.store?.hasContentUseForRetention(of: target) == true }
+    func contentBlocker(for target: PhysicalContentTarget, owner: ExplorerStore,
+                        yieldingPreview: UUID?) -> OneDriveRetentionAvailability? {
+        for observer in observers {
+            guard let store = observer.store else { continue }
+            if let blocker = store.retentionContentBlocker(for: target, owner: owner, yieldingPreview: yieldingPreview) {
+                return blocker
+            }
+        }
+        return PhysicalContentUse.shared.isInUse(of: target, excludingPreviewRequestID: yieldingPreview)
+            ? .releasingContent : nil
     }
-    func begin(_ command: OneDriveRetentionCommand, provider: any OneDriveRetentionProviding) -> Bool {
+
+    func reserve(_ command: OneDriveRetentionCommand, provider: any OneDriveRetentionProviding,
+                 owner: ExplorerStore, yieldingPreview: UUID?) -> Bool {
         guard let entry = command.entry.physicalEntry else { return false }
         let target = PhysicalContentTarget(entry)
-        guard reservation == nil, !provider.isBusy, !hasContentUse(of: target) else { return false }
+        guard reservation == nil, !provider.isBusy,
+              contentBlocker(for: target, owner: owner, yieldingPreview: yieldingPreview) == nil else { return false }
         reservation = Reservation(id: command.id, target: target, provider: provider)
-        OneDriveBadgeCache.shared.retentionChanged(target: target, isBusy: true)
-        command.statusToken = OneDriveBadgeCache.shared.beginOperation(for: entry)
-        for observer in observers { observer.store?.retentionActivityChanged(blocking: target) }
         return true
+    }
+
+    func announce(_ command: OneDriveRetentionCommand) {
+        guard let current = reservation, current.id == command.id, let entry = command.entry.physicalEntry else { return }
+        OneDriveBadgeCache.shared.retentionChanged(target: current.target, isBusy: true)
+        command.statusToken = OneDriveBadgeCache.shared.beginOperation(for: entry)
+        for observer in observers { observer.store?.retentionActivityChanged(blocking: current.target) }
     }
     func finish(_ id: UUID) {
         guard let current = reservation, current.id == id else { return }

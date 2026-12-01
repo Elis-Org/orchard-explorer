@@ -48,4 +48,23 @@ struct PhysicalContentUseTests {
         unknown.end()
         #expect(!uses.isInUse(of: url))
     }
+
+    @Test func previewCanYieldOnlyItsOwnLeaseAndHydrationHold() {
+        let uses = PhysicalContentUse(), preview = UUID()
+        let target = PhysicalContentTarget(url: URL(fileURLWithPath: "/synthetic/provider/document.pptx"))
+        let lease = uses.retain(target, previewRequestID: preview)
+        let hydration = uses.retain(target, previewRequestID: preview)
+        #expect(uses.isInUse(of: target))
+        #expect(!uses.isInUse(of: target, excludingPreviewRequestID: preview))
+        let otherPreview = uses.retain(target, previewRequestID: UUID())
+        #expect(uses.isInUse(of: target, excludingPreviewRequestID: preview))
+        otherPreview.end()
+        let download = uses.retain(target)
+        #expect(uses.isInUse(of: target, excludingPreviewRequestID: preview))
+        download.end()
+        lease.end()
+        #expect(uses.isInUse(of: target))
+        hydration.end()
+        #expect(!uses.isInUse(of: target))
+    }
 }

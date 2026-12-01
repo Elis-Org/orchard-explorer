@@ -6,6 +6,22 @@ import Testing
 
 @Suite(.serialized)
 struct OneDriveRetentionTests {
+    @Test func fileChangedWhilePreviewReleasedRefusesEvenThePolicyQuery() async throws {
+        let fixture = try RetentionFixture(), state = TestRetentionState()
+        let stamp = try #require(fixture.entry.item.statusVersion)
+        let stale = Self.replacingStamp(fixture.entry, with: .init(size: stamp.size + 1,
+            modificationSeconds: stamp.modificationSeconds, modificationNanoseconds: stamp.modificationNanoseconds))
+        for action in [OneDriveRetentionAction.keep, .freeSpace] {
+            await #expect(throws: OneDriveRetentionError.staleTarget) {
+                try await fixture.service(state).perform(action, on: stale, control: TransferControl(), requiringListedVersion: true)
+            }
+        }
+        #expect(state.commands.isEmpty)
+        let kept = try await fixture.service(state).perform(.keep, on: fixture.entry, control: TransferControl(),
+                                                           requiringListedVersion: true)
+        #expect(kept.isConfirmed)
+    }
+
     @Test func verifiedActionStatusBindsRawVersionAndCapturedRoute() async throws {
         let fixture = try RetentionFixture(), state = TestRetentionState()
         let outcome = try await fixture.service(state).perform(.keep, on: fixture.entry, control: TransferControl())

@@ -67,7 +67,9 @@ Hover over a badge or read its accessibility value for the keep setting and any 
 
 For an eligible single online-only file, choose **Download** in the context menu to fetch a local copy. Download leaves the pin setting alone. Orchard Explorer accepts files up to 1 GiB and waits up to 120 seconds. The provider may continue after you stop waiting.
 
-For a single supported file in a OneDrive account under `~/Library/CloudStorage`, **Always Keep on This Device** pins the file. **Free Up Space** asks OneDrive to remove its local copy. Both commands work while the verified OneDrive client is running. Close Preview or finish an active download for the target if its command is unavailable.
+For a single supported file in a OneDrive account under `~/Library/CloudStorage`, **Always Keep on This Device** pins the file. **Free Up Space** asks OneDrive to remove its local copy. Both commands work while the verified OneDrive client is running.
+
+You can choose either command while this window shows a ready preview of the file. Orchard Explorer releases the preview before sending the request. After **Free Up Space**, the pane offers **Resume Preview**. Choosing it can download the file again. If the file is still loading, an explicit download is active, or another window is previewing the file, the menu explains what needs to finish.
 
 If OneDrive clears the pin while the file is still in use, Orchard Explorer reports that removal may finish in the background. While the row is visible and the notice is open, Orchard Explorer can update the badge and notice when it observes that removal has finished. The cloud copy remains available. Folders, mixed selections and search results do not offer retention commands.
 

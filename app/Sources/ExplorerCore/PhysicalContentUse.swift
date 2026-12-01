@@ -38,17 +38,26 @@ public struct PhysicalContentTarget: Sendable {
 public final class PhysicalContentUse: @unchecked Sendable {
     public static let shared = PhysicalContentUse()
     private let lock = NSLock()
-    private var owners: [UUID: PhysicalContentTarget] = [:]
-    public func isInUse(of target: PhysicalContentTarget) -> Bool {
-        lock.withLock { owners.values.contains { $0.conflicts(with: target) } }
+    private struct Use {
+        let target: PhysicalContentTarget
+        let previewRequestID: UUID?
+    }
+    private var owners: [UUID: Use] = [:]
+    public func isInUse(of target: PhysicalContentTarget, excludingPreviewRequestID: UUID? = nil) -> Bool {
+        lock.withLock {
+            owners.values.contains { use in
+                if let excludingPreviewRequestID, use.previewRequestID == excludingPreviewRequestID { return false }
+                return use.target.conflicts(with: target)
+            }
+        }
     }
     public func isInUse(of url: URL) -> Bool { isInUse(of: PhysicalContentTarget(url: url)) }
     func retain(_ url: URL) -> PhysicalContentUseHold {
         retain(PhysicalContentTarget(url: url))
     }
-    func retain(_ target: PhysicalContentTarget) -> PhysicalContentUseHold {
+    func retain(_ target: PhysicalContentTarget, previewRequestID: UUID? = nil) -> PhysicalContentUseHold {
         let id = UUID()
-        lock.withLock { owners[id] = target }
+        lock.withLock { owners[id] = Use(target: target, previewRequestID: previewRequestID) }
         return PhysicalContentUseHold { [self] in
             lock.withLock { _ = owners.removeValue(forKey: id) }
         }
@@ -76,7 +85,8 @@ public struct RetentionAwareContentProvider: ItemContentProviding {
               request.purpose == .preview || request.purpose == .download else {
             return try await base.materialize(request, control: control)
         }
-        let hold = PhysicalContentUse.shared.retain(PhysicalContentTarget(TransferEntry(source: parent, item: request.source.item)))
+        let target = PhysicalContentTarget(TransferEntry(source: parent, item: request.source.item))
+        let hold = PhysicalContentUse.shared.retain(target, previewRequestID: request.purpose == .preview ? request.requestID : nil)
         do {
             try Task.checkCancellation(); try control.checkpoint()
             let lease = try await base.materialize(request, control: control)
