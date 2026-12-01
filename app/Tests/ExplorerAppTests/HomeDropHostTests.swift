@@ -136,4 +136,77 @@ struct HomeDropHostTests {
         #expect(receiver.draggingEntered(info).isEmpty)
         #expect(!receiver.prepareForDragOperation(info))
     }
+
+    @MainActor private final class PendingRecentQuery {
+        var sink: AsyncThrowingStream<[RecentDocument], Error>.Continuation?
+        func snapshots() -> AsyncThrowingStream<[RecentDocument], Error> {
+            AsyncThrowingStream { sink = $0 }
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func removedRecentNeverReturnsFromHomeCache(_ queryFails: Bool, _ hasUnrelatedRow: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let query = PendingRecentQuery()
+        let recent = RecentDocumentStore(systemSnapshots: { _ in query.snapshots() })
+        let documents = try (hasUnrelatedRow ? ["Removed.txt", "Untouched.txt"] : ["Removed.txt"]).map { name in
+            let file = root.appendingPathComponent(name)
+            try Data(name.utf8).write(to: file)
+            return try #require(RecentDocument.capture(file))
+        }
+        // One window is already observing. This Home tab carries its last displayed collection.
+        let observe = Task { await recent.observeSystemRecents() }
+        defer { observe.cancel() }
+        try await p18Wait { recent.systemStatus == .loading && query.sink != nil }
+        recent.replaceSystemRecents(documents)
+        let store = ExplorerStore(initialURL: BrowserPage.home.url, homeURL: root, recentDocuments: recent)
+        defer { store.cancelLoads() }
+        let scope = try #require(store.homeResultScope)
+        let rows = documents.map { HomeResultRow(recent: $0) }
+        store.replaceHomeResults(rows, in: scope)
+        for (index, row) in rows.enumerated() { store.selectHomeResult(row, in: scope, toggling: index > 0) }
+        let oldMembership = rows.last.flatMap { store.activeTab.homeResults.membership(of: $0) }
+
+        // Another Home window removes the first use. No live index results are available
+        // when the original tab renders again, but its cache still contains both occurrences.
+        recent.remove(documents[0])
+        recent.replaceSystemRecents([])
+        if queryFails {
+            query.sink?.finish(throwing: CocoaError(.fileReadUnknown))
+            try await p18Wait { recent.systemStatus == .unavailable }
+        }
+        try #require(recent.entries.isEmpty && store.activeTab.homeResults.rows == rows)
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 650),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let scene = NSHostingView(rootView: ExplorerHomeView(store: store, page: .home))
+        window.contentView = scene
+        window.orderBack(nil)
+        defer { window.close() }
+        let survivors = Array(rows.dropFirst())
+        try await p18Wait {
+            scene.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            let controls = allViews(in: scene).compactMap { $0 as? HomeResultInputControl }
+            return store.activeTab.homeResults.rows == survivors
+                && Set(controls.compactMap { $0.dropRow?.id }) == Set(survivors.map(\.id))
+        }
+        #expect(store.activeTab.homeResults.selection.selectedIDs == Set(survivors.map(\.id)))
+        #expect(store.activeTab.homeResults.selection.focusedID == survivors.last?.id)
+        #expect(store.activeTab.homeResults.membership(of: rows[0]) == nil)
+        if let survivor = survivors.first {
+            #expect(store.activeTab.homeResults.membership(of: survivor) == oldMembership)
+        }
+        if !queryFails {
+            // A successful response remains authoritative and can supply genuinely newer activity.
+            var reopened = documents[0]
+            reopened.openedAt = Date().addingTimeInterval(1)
+            query.sink?.yield([reopened])
+            try await p18Wait { recent.systemStatus == .ready && store.activeTab.homeResults.rows.map(\.id) == [rows[0].id] }
+            #expect(store.activeTab.homeResults.selection.selectedIDs.isEmpty)
+        }
+    }
 }
