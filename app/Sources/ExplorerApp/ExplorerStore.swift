@@ -166,7 +166,8 @@ final class ExplorerStore: ObservableObject {
     private var operationNoticeGeneration = UUID()
     // Conservative after a pathname-based provider handoff: an identity drift
     // must not turn a passive refresh into permission to hydrate a replacement.
-    private var retentionPreviewBarriers: [UUID: CloudContentOrigin] = [:]
+    private var retentionPreviewBarriers: [UUID: (origin: CloudContentOrigin, paused: Bool)] = [:]
+    var retentionPreviewReleaseTimeout: Duration = .seconds(5)
     var cloudCommandTimeoutSeconds = CloudDownloadPolicy.timeoutSeconds
     private var contentIntentIDs: [UUID: UUID] = [:]
     private var contentBarriers: [UUID: CloudContentOrigin] = [:]
@@ -461,6 +462,7 @@ final class ExplorerStore: ObservableObject {
             self.previewHydrationPrepared(prepared)
         }
         self.preview.onRetryRequested = { [weak self] intent in self?.retryPreview(intent) }
+        self.preview.onPausedPreviewResume = { [weak self] request in self?.resumePreviewAfterRetention(request) }
         self.preview.onCloudAttemptEnded = { [weak self] result in
             // Renderer admission must finish its synchronous lease handoff before
             // a coalesced read can replace its presentation.
@@ -705,6 +707,18 @@ final class ExplorerStore: ObservableObject {
         updateHomeInspection()
         guard !tabs.isEmpty else { preview.show(nil); return }
         var request = selectedPreviewRequest
+        if let entry = request?.entry, let physical = entry.physicalEntry, let origin = contentOrigin(for: entry) {
+            if OneDriveRetentionActivity.shared.blocks(PhysicalContentTarget(physical)) {
+                protectPreviewAfterRetention(origin)
+                preview.show(nil)
+                return
+            }
+            if retentionBarrierMatches(origin), retentionPreviewBarriers[activeTabID]?.paused == true {
+                request?.placeholder = .pausedForRetention
+                preview.show(request)
+                return
+            }
+        }
         if let request, contentHandoffs.values.contains(where: { handoff in
             handoff.owner == .preview(handoff.requestID) && handoff.receipt != nil && !handoff.invalidated
                 && preview.hasAcceptedPresentation(for: handoff.requestID)
@@ -716,11 +730,7 @@ final class ExplorerStore: ObservableObject {
             // Hiding, changing source, remounting or invalidating proof still wins.
             return
         }
-        if let entry = request?.entry, let physical = entry.physicalEntry, let origin = contentOrigin(for: entry) {
-            if OneDriveRetentionActivity.shared.blocks(PhysicalContentTarget(physical)) {
-                retentionPreviewBarriers[activeTabID] = origin
-                preview.show(nil); return
-            }
+        if let entry = request?.entry, let origin = contentOrigin(for: entry) {
             if let command = cloudCommand, command.origin == origin, command.waitingPreviewID == nil {
                 preview.show(nil); return
             }
@@ -755,46 +765,58 @@ final class ExplorerStore: ObservableObject {
         return entries[0]
     }
 
-    var oneDriveRetentionSelectionAvailability: CloudDownloadAvailability? {
+    var oneDriveRetentionSelectionAvailability: OneDriveRetentionAvailability? {
         guard activeTab.search == nil, let entry = onlySelectedOperationEntry, let physical = entry.physicalEntry,
               OneDriveRetentionService.isCandidate(entry.item) else { return nil }
-        let reason: String?
-        // An owned CLI child can become visible before its PID is registered.
-        // The already-owned operation is the useful fact in every window.
-        if retentionCommand != nil || OneDriveRetentionActivity.shared.isBusy || oneDriveRetentionProvider.isBusy {
-            reason = "A OneDrive command is still running."
-        } else {
-            switch oneDriveRetentionProvider.syncState {
-            case .unknown:
-                reason = "OneDrive’s running state could not be verified. Try again, or manage this file in Finder."
-            case .running, .stopped:
-                if !isCommandIdle || activeTab.isLoading || activeTab.isRefreshing || cloudCommand != nil {
-                    reason = "Finish the current action first."
-                } else if OneDriveRetentionActivity.shared.hasContentUse(of: PhysicalContentTarget(physical)) {
-                    reason = "Close Preview or wait for the download of this file to finish."
-                } else { reason = nil }
-            }
-        }
-        return CloudDownloadAvailability(isEnabled: reason == nil, disabledReason: reason)
+        if retentionCommand != nil || OneDriveRetentionActivity.shared.isBusy || oneDriveRetentionProvider.isBusy { return .busy }
+        if oneDriveRetentionProvider.syncState == .unknown { return .syncUnknown }
+        if cloudCommand != nil { return .downloading }
+        if !isCommandIdle || activeTab.isLoading || activeTab.isRefreshing { return .currentAction }
+        let ready = acceptedPreviewForRetention(entry)
+        return OneDriveRetentionActivity.shared.contentBlocker(for: PhysicalContentTarget(physical), owner: self,
+                                                              yieldingPreview: ready) ?? .available(yieldingPreview: ready)
+    }
+
+    private func acceptedPreviewForRetention(_ entry: ItemOperationEntry) -> UUID? {
+        guard let id = preview.acceptedRequestID, contentHandoffs[id]?.invalidated != false,
+              let admitted = preview.admittedRequest, samePreviewSource(admitted, selectedPreviewRequest),
+              let shown = admitted.entry, shown.context == entry.context, shown.item.identity == entry.item.identity,
+              shown.item.url.absoluteString == entry.item.url.absoluteString, entry.item.statusVersion != nil,
+              shown.item.statusVersion == entry.item.statusVersion else { return nil }
+        return id
     }
     var canChangeOneDriveRetention: Bool { oneDriveRetentionSelectionAvailability?.isEnabled == true }
 
     func performOneDriveRetention(_ action: OneDriveRetentionAction) {
         retireDeferredRemovalNotice()
-        guard canChangeOneDriveRetention, let entry = onlySelectedOperationEntry,
+        guard case .available(let yieldingPreview)? = oneDriveRetentionSelectionAvailability, let entry = onlySelectedOperationEntry,
               let physical = entry.physicalEntry, let origin = contentOrigin(for: entry) else { return }
         let command = OneDriveRetentionCommand(action: action, entry: entry, origin: origin)
-        guard OneDriveRetentionActivity.shared.begin(command, provider: oneDriveRetentionProvider) else { return }
-        OneDriveBadgeCache.shared.cancelFollowUp(owner: cloudStatusOwner)
+        let activity = OneDriveRetentionActivity.shared
+        guard activity.reserve(command, provider: oneDriveRetentionProvider, owner: self, yieldingPreview: yieldingPreview) else { return }
         retentionCommand = command
-        retentionPreviewBarriers[origin.tabID] = origin
+        protectPreviewAfterRetention(origin)
+        OneDriveBadgeCache.shared.cancelFollowUp(owner: cloudStatusOwner)
         operationNotice = nil
-        cloudCommandProgress = CloudCommandProgress(itemName: entry.item.name, phase: .updatingRetention)
+        cloudCommandProgress = CloudCommandProgress(itemName: entry.item.name,
+            phase: yieldingPreview == nil ? .updatingRetention : .waitingForPreview)
+        activity.announce(command)
+        let deadline = ContinuousClock.now + retentionPreviewReleaseTimeout
         let provider = oneDriveRetentionProvider, control = command.control
         command.task = Task { [weak self, weak command] in
             do {
                 try Task.checkCancellation()
-                let outcome = try await provider.perform(action, on: physical, control: control)
+                let target = PhysicalContentTarget(physical)
+                if let yieldingPreview {
+                    while try self?.previewReleaseFinished(command, target: target, releasing: yieldingPreview,
+                                                          deadline: deadline) == false {
+                        try await Task.sleep(for: .milliseconds(25))
+                    }
+                }
+                guard try self?.admitRetentionProvider(command, target: target, yieldedPreview: yieldingPreview != nil) == true
+                else { throw CancellationError() }
+                let outcome = try await provider.perform(action, on: physical, control: control,
+                                                         requiringListedVersion: yieldingPreview != nil)
                 try Task.checkCancellation()
                 guard let self, let command, self.retentionCommand === command else { return }
                 guard self.isContentOriginCurrent(command.origin) else {
@@ -805,12 +827,54 @@ final class ExplorerStore: ObservableObject {
                     deferredOutcome: outcome)
             } catch {
                 guard let self, let command, self.retentionCommand === command else { return }
-                self.finishOneDriveRetention(command,
-                    notice: self.isContentOriginCurrent(command.origin) ? error.localizedDescription : nil,
-                    refresh: self.isContentOriginCurrent(command.origin))
+                let notice = (error as? OneDriveRetentionError) == .contentInUse
+                    ? "Preview or Download is using this file. No OneDrive retention change was submitted." : error.localizedDescription
+                self.finishOneDriveRetention(command, notice: self.isContentOriginCurrent(command.origin) ? notice : nil,
+                                             refresh: self.isContentOriginCurrent(command.origin))
             }
         }
     }
+    private func previewReleaseFinished(_ command: OneDriveRetentionCommand?, target: PhysicalContentTarget,
+                                        releasing previewID: UUID, deadline: ContinuousClock.Instant) throws -> Bool {
+        try Task.checkCancellation()
+        guard let command, retentionCommand === command, isContentOriginCurrent(command.origin),
+              onlySelectedOperationEntry?.item.statusVersion == command.entry.item.statusVersion else {
+            throw OneDriveRetentionError.staleTarget
+        }
+        guard ContinuousClock.now < deadline else { throw PreviewReleaseTimeout() }
+        if OneDriveRetentionActivity.shared.contentBlocker(for: target, owner: self, yieldingPreview: previewID) != nil {
+            throw OneDriveRetentionError.contentInUse
+        }
+        return !PhysicalContentUse.shared.isInUse(of: target)
+    }
+
+    private struct PreviewReleaseTimeout: LocalizedError {
+        var errorDescription: String? { "Preview did not release the file in time. No OneDrive retention change was submitted." }
+    }
+
+    private func admitRetentionProvider(_ command: OneDriveRetentionCommand?, target: PhysicalContentTarget,
+                                        yieldedPreview: Bool) throws -> Bool {
+        try Task.checkCancellation()
+        guard let command else { return false }
+        guard retentionCommand === command, isContentOriginCurrent(command.origin) else { throw OneDriveRetentionError.staleTarget }
+        if yieldedPreview {
+            guard isCommandIdle, !activeTab.isLoading, !activeTab.isRefreshing, cloudCommand == nil,
+                  onlySelectedOperationEntry?.item.statusVersion == command.entry.item.statusVersion else {
+                throw OneDriveRetentionError.staleTarget
+            }
+            guard !oneDriveRetentionProvider.isBusy else { throw OneDriveRetentionError.busy }
+            guard oneDriveRetentionProvider.syncState != .unknown else { throw OneDriveRetentionError.syncStateUnknown }
+            guard OneDriveRetentionActivity.shared.contentBlocker(for: target, owner: self, yieldingPreview: nil) == nil else {
+                throw OneDriveRetentionError.contentInUse
+            }
+            if command.action == .freeSpace { retentionPreviewBarriers[command.origin.tabID]?.paused = true }
+            cloudCommandProgress = CloudCommandProgress(itemName: command.entry.item.name, phase: .updatingRetention)
+        }
+        try command.control.checkpoint()
+        command.startedProvider = true
+        return true
+    }
+
     private func finishOneDriveRetention(_ command: OneDriveRetentionCommand, notice: String?,
                                         refresh: Bool, resumePreview: Bool = true,
                                         deferredOutcome: OneDriveRetentionOutcome? = nil) {
@@ -879,19 +943,37 @@ final class ExplorerStore: ObservableObject {
         operationNotice = OneDriveRetentionCommand.onlineOnlyNotice(name: current.item.name)
     }
     private func retentionBarrierMatches(_ origin: CloudContentOrigin) -> Bool {
-        guard let barrier = retentionPreviewBarriers[origin.tabID] else { return false }
+        guard let barrier = retentionPreviewBarriers[origin.tabID]?.origin else { return false }
         return barrier.intentID == origin.intentID && barrier.location == origin.location
             && barrier.searchID == origin.searchID && barrier.searchGeneration == origin.searchGeneration
             && barrier.url == origin.url && barrier.homeGeneration == origin.homeGeneration
     }
-    func hasContentUseForRetention(of target: PhysicalContentTarget) -> Bool {
+    private func protectPreviewAfterRetention(_ origin: CloudContentOrigin) {
+        if !retentionBarrierMatches(origin) { retentionPreviewBarriers[origin.tabID] = (origin, false) }
+    }
+
+    private func resumePreviewAfterRetention(_ request: PreviewRequest) {
+        guard preview.state == .pausedForRetention, let current = selectedPreviewRequest, samePreviewSource(current, request),
+              let entry = current.entry, let physical = entry.physicalEntry, let origin = contentOrigin(for: entry),
+              isContentOriginCurrent(origin), retentionBarrierMatches(origin), retentionPreviewBarriers[origin.tabID]?.paused == true,
+              !activeTab.isLoading, !activeTab.isRefreshing, retentionCommand == nil, cloudCommand == nil, isCommandIdle,
+              !OneDriveRetentionActivity.shared.blocks(PhysicalContentTarget(physical)) else { return }
+        invalidateCloudCommandForNewIntent(clearBarrier: true)
+        updatePreviewRequest()
+    }
+
+    func retentionContentBlocker(for target: PhysicalContentTarget, owner: ExplorerStore,
+                                yieldingPreview: UUID?) -> OneDriveRetentionAvailability? {
         if let entry = cloudCommand?.entry.physicalEntry,
-           PhysicalContentTarget(entry).conflicts(with: target) { return true }
+           PhysicalContentTarget(entry).conflicts(with: target) { return .downloading }
         guard let entry = preview.admittedRequest?.entry?.physicalEntry,
-              PhysicalContentTarget(entry).conflicts(with: target) else { return false }
+              PhysicalContentTarget(entry).conflicts(with: target) else { return nil }
         switch preview.state {
-        case .preparing, .downloading, .ready: return true
-        default: return false
+        case .ready:
+            if self === owner, let yieldingPreview, preview.acceptedRequestID == yieldingPreview { return nil }
+            return self === owner ? .preparingPreview : .otherPreview
+        case .preparing, .downloading: return self === owner ? .preparingPreview : .otherPreview
+        default: return nil
         }
     }
     func retentionActivityChanged(blocking target: PhysicalContentTarget?) {
@@ -899,7 +981,7 @@ final class ExplorerStore: ObservableObject {
            PhysicalContentTarget(pending.entry).conflicts(with: target) { retireDeferredRemovalNotice() }
         if let target, !tabs.isEmpty, let entry = homeInspectionEntry ?? onlySelectedOperationEntry, let physical = entry.physicalEntry,
            PhysicalContentTarget(physical).conflicts(with: target),
-           let origin = contentOrigin(for: entry) { retentionPreviewBarriers[origin.tabID] = origin }
+           let origin = contentOrigin(for: entry) { protectPreviewAfterRetention(origin) }
         objectWillChange.send()
         updatePreviewRequest()
     }
@@ -1049,7 +1131,7 @@ final class ExplorerStore: ObservableObject {
     }
     func cancelCloudCommand() {
         if let command = retentionCommand {
-            finishOneDriveRetention(command, notice: OneDriveRetentionCommand.stoppedNotice, refresh: true)
+            finishOneDriveRetention(command, notice: command.cancellationNotice, refresh: true)
             return
         }
         guard let session = cloudCommand else { return }
@@ -1067,7 +1149,7 @@ final class ExplorerStore: ObservableObject {
         OneDriveBadgeCache.shared.cancelFollowUp(owner: cloudStatusOwner)
         retireDeferredRemovalNotice()
         if let command = retentionCommand {
-            finishOneDriveRetention(command, notice: selectionChanged ? OneDriveRetentionCommand.stoppedNotice : nil,
+            finishOneDriveRetention(command, notice: selectionChanged ? command.cancellationNotice : nil,
                                     refresh: false, resumePreview: false)
         }
         if let session = cloudCommand {
@@ -4022,7 +4104,8 @@ final class ExplorerStore: ObservableObject {
             if activeTab.search != nil { OneDriveBadgeCache.shared.hintVisibleSearch(in: cloudStatusOwner) }
             else if activePage == nil { OneDriveBadgeCache.shared.hint(folder: activeTab.url, reason: .explicitRefresh) }
         }
-        invalidateCloudCommandForNewIntent(clearBarrier: true)
+        // A metadata refresh alone must not reopen a preview paused by Free Up Space.
+        invalidateCloudCommandForNewIntent(clearBarrier: retentionPreviewBarriers[activeTabID]?.paused != true)
         if grantingSidebarAccess { ownedSidebarModel?.invalidateVisiblePresence() }
         preview.show(nil)
         deferredPreviewLoads.removeValue(forKey: activeTabID)

@@ -61,7 +61,7 @@ struct PreviewRetryIntent {
 }
 
 enum PreviewState: Equatable {
-    case empty, multiple, unsupported, downloading, preparing, ready(UUID), failed(String)
+    case empty, multiple, unsupported, downloading, preparing, ready(UUID), failed(String), pausedForRetention
 }
 
 @MainActor
@@ -135,6 +135,7 @@ final class ItemPreviewModel: ObservableObject {
     var onHydrationPrepared: ((PreviewHydrationPrepared) -> Void)?
     var onCloudAttemptEnded: ((PreviewAttemptEnded) -> Void)?
     var onRetryRequested: ((PreviewRetryIntent) -> Void)?
+    var onPausedPreviewResume: ((PreviewRequest) -> Void)?
     var admittedRequest: PreviewRequest? { request }
     var activeCloudAttempt: PreviewAttempt? { cloudAttempt.map { PreviewAttempt(id: generation, request: $0.request) } }
     private var usesCloudLifecycle: Bool {
@@ -145,6 +146,13 @@ final class ItemPreviewModel: ObservableObject {
         guard generation == attemptID, case .ready = state else { return false }
         return pending == nil && task == nil && cloudAttempt == nil
     }
+    var acceptedRequestID: UUID? { hasAcceptedPresentation(for: generation) ? generation : nil }
+
+    func resumePausedPreview() {
+        guard state == .pausedForRetention, let request else { return }
+        onPausedPreviewResume?(request)
+    }
+
     func isCurrent(_ intent: PreviewRetryIntent) -> Bool {
         canRetry && generation == intent.attemptID && request == intent.request
     }

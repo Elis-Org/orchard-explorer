@@ -98,7 +98,8 @@ struct LocalPhysicalFileHydrator: PhysicalFileHydrating {
         let seconds = min(timeoutSeconds, CloudDownloadPolicy.timeoutSeconds)
         // Captured by the actual blocking closures, so a cancelled caller cannot
         // erase the use while native coordination or metadata work still runs.
-        let contentUse = PhysicalContentUse.shared.retain(PhysicalContentTarget(entry))
+        let contentUse = PhysicalContentUse.shared.retain(PhysicalContentTarget(entry),
+            previewRequestID: purpose == .preview ? requestID : nil)
         let deadline = ContinuousClock.now + .seconds(seconds), attempt = HydrationAttemptState()
         do {
             let result = try await withThrowingTaskGroup(of: PreparedPhysicalContent.self) { group in

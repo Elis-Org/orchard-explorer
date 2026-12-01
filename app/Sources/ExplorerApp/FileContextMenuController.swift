@@ -213,16 +213,17 @@ final class FileContextMenuController: NSObject {
 
     @discardableResult
     private func add(_ menu: ContextCommandMenu, _ title: String, _ command: Command, action: Selector,
-                     enabled: @escaping (ExplorerStore) -> Bool,
+                     enabled: @escaping (ExplorerStore) -> Bool, liveInitialState: Bool? = nil,
                      revalidate: ((ExplorerStore, NSMenuItem) -> Bool)? = nil,
                      key: String = "", modifiers: NSEvent.ModifierFlags = [], object: Any? = nil,
                      image: NSImage? = nil) -> NSMenuItem {
         let entry = NSMenuItem(title: title, action: action, keyEquivalent: key)
         entry.keyEquivalentModifierMask = modifiers
-        entry.isEnabled = store.map(enabled) ?? false
+        entry.isEnabled = liveInitialState ?? (store.map(enabled) ?? false)
         entry.identifier = NSUserInterfaceItemIdentifier("context-" + command.rawValue)
         entry.representedObject = object
-        let binding = ContextMenuBinding(controller: self, menu: menu, item: entry, selector: action) { store, item in
+        let binding = ContextMenuBinding(controller: self, menu: menu, item: entry, selector: action,
+                                         updatesWhileOpen: liveInitialState != nil) { store, item in
             enabled(store) && (revalidate?(store, item) ?? true)
         }
         menu.bindings.append(binding)
@@ -276,10 +277,11 @@ final class FileContextMenuController: NSObject {
     private func addOneDriveRetention(_ menu: ContextCommandMenu, store: ExplorerStore) {
         guard let availability = store.oneDriveRetentionSelectionAvailability else { return }
         let keep = add(menu, "Always Keep on This Device", .oneDriveKeep, action: #selector(keepOnDevice),
-                       enabled: { $0.canChangeOneDriveRetention })
+                       enabled: { $0.canChangeOneDriveRetention }, liveInitialState: availability.isEnabled)
         let free = add(menu, "Free Up Space", .oneDriveFreeSpace, action: #selector(freeUpSpace),
-                       enabled: { $0.canChangeOneDriveRetention })
-        keep.toolTip = availability.disabledReason; free.toolTip = availability.disabledReason
+                       enabled: { $0.canChangeOneDriveRetention }, liveInitialState: availability.isEnabled)
+        menu.retentionItems = [keep, free]
+        for item in menu.retentionItems { item.toolTip = availability.disabledReason }
     }
 
     /// File, folder and multiple-selection menus (UI-MENU-003/004, FR-MENU-001/003).

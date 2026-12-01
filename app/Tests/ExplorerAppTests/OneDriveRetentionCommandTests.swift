@@ -23,6 +23,11 @@ private final class RetentionCommandProvider: OneDriveRetentionProviding, @unche
         }
     }
     func perform(_ action: OneDriveRetentionAction, on entry: TransferEntry,
+                 control: TransferControl, requiringListedVersion: Bool) async throws -> OneDriveRetentionOutcome {
+        if requiringListedVersion && entry.item.statusVersion == nil { throw OneDriveRetentionError.staleTarget }
+        return try await perform(action, on: entry, control: control)
+    }
+    func perform(_ action: OneDriveRetentionAction, on entry: TransferEntry,
                  control: TransferControl) async throws -> OneDriveRetentionOutcome {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
@@ -81,16 +86,28 @@ private final class RetentionDelayedLease: MaterializedContentLease, @unchecked 
     private let lock = NSLock()
     private var pending: CheckedContinuation<ContentLeaseReleaseResult, Never>?
     private var count = 0
+    private var releaseAllowed = false
     var releaseCalls: Int { lock.withLock { count } }
     init(_ entry: TransferEntry) { physicalEntry = entry }
     func validateForUse() async throws {}
     func release() async -> ContentLeaseReleaseResult {
         await withCheckedContinuation { continuation in
-            lock.withLock { count += 1; pending = continuation }
+            let allowed = lock.withLock {
+                count += 1
+                if releaseAllowed { return true }
+                pending = continuation
+                return false
+            }
+            if allowed { continuation.resume(returning: .init(disposition: .released)) }
         }
     }
     func finishRelease() {
-        let value = lock.withLock { let value = pending; pending = nil; return value }
+        let value = lock.withLock {
+            releaseAllowed = true
+            let value = pending
+            pending = nil
+            return value
+        }
         value?.resume(returning: .init(disposition: .released))
     }
 }
@@ -99,10 +116,11 @@ private final class RetentionDelayedLease: MaterializedContentLease, @unchecked 
 @MainActor
 struct OneDriveRetentionCommandTests {
     private func source(_ suffix: String = UUID().uuidString, availability: FileAvailability = .availableLocally,
-                        regular: Bool? = true, identity: LocalFileIdentity? = nil) -> TransferEntry {
+                        regular: Bool? = true, identity: LocalFileIdentity? = nil,
+                        fileExtension: String = "txt") -> TransferEntry {
         let root = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/CloudStorage/OneDrive-RetentionTests", isDirectory: true)
-        let name = "synthetic-\(suffix).txt"
+        let name = "synthetic-\(suffix).\(fileExtension)"
         let item = FileItem(url: root.appendingPathComponent(name), name: name, isDirectory: false,
             isSymbolicLink: false, size: 65_536, modifiedAt: nil, kind: "Text",
             identity: identity ?? LocalFileIdentity(device: 1, inode: 9_001, birthSeconds: 1, birthNanoseconds: 0),
@@ -428,6 +446,156 @@ struct OneDriveRetentionCommandTests {
         try await waitFor { !OneDriveRetentionActivity.shared.isBusy }
         #expect(store.operationNotice == notice)
         try await settle(store, provider: provider)
+    }
+
+    private struct ReadyRetentionPreview {
+        let store: ExplorerStore
+        let provider: RetentionCommandProvider
+        let content: RetentionContentProvider
+        let lease: RetentionDelayedLease
+        let entry: TransferEntry
+        let controller: FileContextMenuController
+        let rendererDetached: () -> Bool
+
+        @MainActor
+        func activate(_ action: OneDriveRetentionAction) throws {
+            let menu = try #require(controller.menu(for: entry.item) as? ContextCommandMenu)
+            let identifier = action == .keep ? "context-oneDriveKeep" : "context-oneDriveFreeSpace"
+            let row = try #require(menu.items.first { $0.identifier?.rawValue == identifier })
+            try #require(row.isEnabled, "An owned ready Preview should yield to this file's retention command")
+            let session = ContextMenuActionSession(menu: menu, controller: controller)
+            try #require(session.activate(row))
+            #expect(!session.activate(row))
+        }
+    }
+
+    private func withReadyRetentionPreview(_ exercise: (ReadyRetentionPreview) async throws -> Void) async throws {
+        _ = NSApplication.shared
+        let entry = source(fileExtension: "pptx"), provider = RetentionCommandProvider()
+        provider.running = true
+        let content = RetentionContentProvider()
+        let (store, _) = try await setup(entry, provider: provider, content: content)
+        let lease = RetentionDelayedLease(entry), owner = PreviewPresentationOwner()
+        let renderer = UUID()
+        var detached = false
+        store.preview.registerRenderer(id: renderer) { _ = owner.clear() }
+        defer {
+            store.cancelLoads()
+            store.preview.unregisterRenderer(id: renderer)
+            _ = owner.clear()
+            lease.finishRelease()
+            provider.stop()
+            Task { await content.stop() }
+        }
+        store.togglePreviewPane()
+        store.setPreviewSurfaceVisible(true)
+        try await waitFor("resident preview request") { await content.requests.count == 1 }
+        await content.finish(lease)
+        try await waitFor("ready preview") {
+            if case .ready = store.preview.state { return true }
+            return false
+        }
+        guard case .ready(let presentationID) = store.preview.state else {
+            Issue.record("Preview lost its ready presentation")
+            return
+        }
+        let presentation = try #require(store.preview.takePresentation(presentationID))
+        owner.accept(presentation) { detached = true }
+        await content.setFailImmediately()
+        let target = PhysicalContentTarget(entry)
+        try #require(PhysicalContentUse.shared.isInUse(of: target))
+
+        let fixture = ReadyRetentionPreview(store: store, provider: provider, content: content, lease: lease, entry: entry,
+                                            controller: FileContextMenuController(store: store), rendererDetached: { detached })
+        try await exercise(fixture)
+    }
+
+    @Test(arguments: [OneDriveRetentionAction.keep, .freeSpace], [false, true])
+    func ownReadyPreviewYieldsToMenuAfterLeaseRelease(_ action: OneDriveRetentionAction,
+                                                      cancelBeforeRelease: Bool) async throws {
+        try await withReadyRetentionPreview { fixture in
+            let store = fixture.store, provider = fixture.provider, target = PhysicalContentTarget(fixture.entry)
+            try fixture.activate(action)
+            try await waitFor("renderer detachment and pending lease release") {
+                fixture.rendererDetached() && fixture.lease.releaseCalls == 1
+            }
+            #expect(PhysicalContentUse.shared.isInUse(of: target))
+            #expect(provider.calls.isEmpty)
+            if cancelBeforeRelease {
+                store.setSelection([], focusedID: nil)
+                #expect(store.cloudCommandProgress == nil)
+            }
+            fixture.lease.finishRelease()
+            try await waitFor("physical release") { !PhysicalContentUse.shared.isInUse(of: target) }
+            if cancelBeforeRelease {
+                try await waitFor("cancelled retention") { !OneDriveRetentionActivity.shared.isBusy }
+                #expect(provider.calls.isEmpty)
+            } else {
+                try await waitFor("provider dispatch") { provider.calls == [action] }
+                provider.finish(outcome(action, dataless: action == .freeSpace, mode: .running))
+                try await waitFor("retention completion") {
+                    store.cloudCommandProgress == nil && !OneDriveRetentionActivity.shared.isBusy
+                }
+                #expect(provider.calls == [action])
+            }
+            let laterRequests = await fixture.content.requests.dropFirst()
+            #expect(laterRequests.allSatisfy { $0.hydrationPolicy == .residentOnly })
+        }
+    }
+
+    @Test(arguments: ["timeout", "changedVersion", "unknownSync"])
+    func ownReadyPreviewChangedWhileReleasingDoesNotReachProvider(_ reason: String) async throws {
+        try await withReadyRetentionPreview { fixture in
+            let store = fixture.store, item = fixture.entry.item
+            if reason == "timeout" { store.retentionPreviewReleaseTimeout = .milliseconds(80) }
+            try fixture.activate(.freeSpace)
+            try await waitFor("pending physical release") { fixture.lease.releaseCalls == 1 }
+            switch reason {
+            case "changedVersion":
+                store.tabs[0].items = [FileItem(url: item.url, name: item.name, isDirectory: false,
+                    isSymbolicLink: false, size: 8_192, modifiedAt: nil, kind: item.kind, identity: item.identity,
+                    availability: .availableLocally, isRegularFile: true,
+                    statusVersion: .init(size: 8_192, modificationSeconds: 2, modificationNanoseconds: 0))]
+                fixture.lease.finishRelease()
+            case "unknownSync":
+                fixture.provider.runningStateUnavailable = true
+                fixture.lease.finishRelease()
+            default:
+                break
+            }
+            try await waitFor("retention request retired") { !OneDriveRetentionActivity.shared.isBusy }
+            #expect(fixture.provider.calls.isEmpty)
+            if reason == "timeout" { #expect(store.operationNotice?.contains("did not release the file in time") == true) }
+            fixture.lease.finishRelease()
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func ownReadyPreviewStaysPausedAfterFreeUntilExplicitResume(_ deferred: Bool) async throws {
+        try await withReadyRetentionPreview { fixture in
+            let store = fixture.store
+            try fixture.activate(.freeSpace)
+            try await waitFor("ready renderer released") { fixture.lease.releaseCalls == 1 }
+            fixture.lease.finishRelease()
+            try await waitFor("Free dispatch") { fixture.provider.calls == [.freeSpace] }
+            let result = deferred
+                ? OneDriveRetentionOutcome(policy: .unpinned, isDataless: false, providerVersion: "synthetic",
+                    isConfirmed: false, message: "Removal is pending.", mode: .running, removalDeferred: true)
+                : outcome(.freeSpace, dataless: true, mode: .running)
+            fixture.provider.finish(result)
+            try await waitFor("paused preview after automatic refresh") {
+                store.cloudCommandProgress == nil && !store.activeTab.isRefreshing && store.preview.state == .pausedForRetention
+            }
+            store.refresh()
+            try await waitFor("paused preview after manual refresh") {
+                !store.activeTab.isLoading && !store.activeTab.isRefreshing && store.preview.state == .pausedForRetention
+            }
+            #expect(await fixture.content.requests.count == 1)
+            store.preview.resumePausedPreview()
+            try await waitFor("explicit preview resume") { await fixture.content.requests.count == 2 }
+            #expect(await fixture.content.requests.last?.hydrationPolicy == .whenNeeded)
+            #expect(fixture.provider.calls == [.freeSpace])
+        }
     }
 
     @Test(arguments: ["preview", "download"], [false, true])
@@ -772,5 +940,175 @@ struct OneDriveRetentionCommandTests {
                 isConfirmed: false, message: message, mode: .running)
             #expect(OneDriveRetentionCommand.notice(uncertain, action: .freeSpace, name: "synthetic.txt") == message)
         }
+    }
+
+    /// Keep the real file-action panel and controls off the desktop while supplying
+    /// their AppKit ownership and pointer coordinates.
+    @MainActor private final class RetentionPanelWindow: FileActionsPanel {
+        var pointer = NSPoint(x: -10000, y: -10000)
+        override var mouseLocationOutsideOfEventStream: NSPoint { pointer }
+        override var isMainWindow: Bool { true }
+        override var isKeyWindow: Bool { true }
+        override var isVisible: Bool { true }
+        override func makeKeyAndOrderFront(_ sender: Any?) {}
+        override func orderFront(_ sender: Any?) {}
+
+        static func make() -> RetentionPanelWindow {
+            let window = RetentionPanelWindow(contentRect: NSRect(x: 40, y: 300, width: 600, height: 400),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            return window
+        }
+    }
+
+    @MainActor private struct OpenRetentionMenu {
+        let origin: RetentionPanelWindow
+        let window: RetentionPanelWindow
+        let controller: FileContextMenuController
+        let menu: ContextCommandMenu
+        let panel: FileContextMenuPanelController
+        let rows: [(item: NSMenuItem, button: ContextActionButton)]
+
+        init(_ store: ExplorerStore, entry: TransferEntry, keyboard: Bool = false) throws {
+            let origin = RetentionPanelWindow.make(), window = RetentionPanelWindow.make()
+            let controller = FileContextMenuController(store: store)
+            let menu = try #require(controller.menu(for: entry.item) as? ContextCommandMenu)
+            let panel = FileContextMenuPanelController(controller: controller, menu: menu,
+                origin: try #require(origin.contentView), point: NSPoint(x: 10, y: 200), keyboard: keyboard,
+                panel: window, panelFactory: { RetentionPanelWindow.make() }, isApplicationActive: { true })
+            panel.show()
+            let root = try #require(window.contentView)
+            root.layoutSubtreeIfNeeded()
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+            let buttons = descendants(root).compactMap { $0 as? ContextActionButton }
+            var found: [(NSMenuItem, ContextActionButton)] = []
+            for id in ["context-oneDriveKeep", "context-oneDriveFreeSpace"] {
+                let item = try #require(menu.items.first { $0.identifier?.rawValue == id })
+                let button = try #require(buttons.first { $0.identifier?.rawValue == id })
+                found.append((item, button))
+            }
+            self.origin = origin
+            self.window = window
+            self.controller = controller
+            self.menu = menu
+            self.panel = panel
+            rows = found
+        }
+
+        func key(_ characters: String, code: UInt16) throws {
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 1, windowNumber: window.windowNumber, context: nil, characters: characters,
+                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            #expect(window.routeKey?(event) == true)
+        }
+
+        func close() {
+            panel.dismiss(reason: .replacement)
+            window.close()
+            origin.close()
+        }
+    }
+
+    @Test(arguments: [OneDriveRetentionAction.keep, .freeSpace])
+    func openRetentionMenuRecoversFromActivationRefresh(_ action: OneDriveRetentionAction) async throws {
+        _ = NSApplication.shared
+        let entry = source(), provider = RetentionCommandProvider()
+        provider.running = true
+        let (store, loader) = try await setup(entry, provider: provider)
+        defer { store.cancelLoads(); provider.stop() }
+        let before = store.contextMenuLoadGeneration
+        store.refreshAfterActivation()
+        try #require(store.activeTab.isRefreshing && store.contextMenuLoadGeneration != before)
+        // Both calls run in this main-actor turn, before the folder read can commit.
+        let open = try OpenRetentionMenu(store, entry: entry)
+        defer { open.close() }
+        for row in open.rows {
+            #expect(!row.item.isEnabled && !row.button.isAccessibilityEnabled())
+            #expect(row.button.accessibilityHelp() == "Finish the current action first.")
+            #expect(!row.button.accessibilityPerformPress())
+        }
+        let target = open.rows[action == .keep ? 0 : 1]
+        open.window.pointer = target.button.convert(NSPoint(x: target.button.bounds.midX,
+            y: target.button.bounds.midY), to: nil)
+        target.button.updateTrackingAreas()
+        #expect(!target.button.pointerInside)
+        try await waitFor("unchanged automatic listing") {
+            let reads = await loader.reads
+            return reads >= 2 && !store.activeTab.isRefreshing && store.canChangeOneDriveRetention
+        }
+        try #require(open.panel.isPresented && open.menu.snapshot.matches(store))
+        try await waitFor("same open panel enables both retention commands") {
+            open.rows.allSatisfy { $0.item.isEnabled && $0.button.isAccessibilityEnabled() }
+        }
+        for row in open.rows {
+            #expect(row.button.window === open.window && row.item.target is ContextMenuBinding)
+            #expect(row.item.toolTip == nil && row.button.accessibilityHelp() == nil)
+            #expect(row.button.toolTip == row.item.title)
+        }
+        try await waitFor("stationary pointer on the now-enabled command") {
+            target.button.pointerInside && open.panel.navigation.focused === target.item
+        }
+        #expect(target.button.accessibilityPerformPress())
+        #expect(!target.button.accessibilityPerformPress())
+        try await waitFor("one command on the original selection") { provider.calls == [action] }
+        provider.finish(outcome(action, dataless: action == .freeSpace, mode: .running))
+        try await waitFor { store.cloudCommandProgress == nil && !OneDriveRetentionActivity.shared.isBusy }
+    }
+
+    @Test func openRetentionMenuRechecksUnknownStateAndKeepsKeyboardNavigation() async throws {
+        _ = NSApplication.shared
+        let entry = source(), provider = RetentionCommandProvider()
+        let (store, _) = try await setup(entry, provider: provider)
+        defer { store.cancelLoads(); provider.stop() }
+        let open = try OpenRetentionMenu(store, entry: entry, keyboard: true)
+        defer { open.close() }
+        try open.key("a", code: 0)
+        let keep = open.rows[0]
+        try #require(open.panel.navigation.focused === keep.item && keep.button.keyboardFocused)
+        provider.runningStateUnavailable = true
+        store.retentionActivityChanged(blocking: nil)
+        try await waitFor("both visible rows reflect unknown sync state") {
+            open.rows.allSatisfy { !$0.item.isEnabled && !$0.button.isAccessibilityEnabled() }
+        }
+        for row in open.rows {
+            #expect(row.button.accessibilityHelp() == store.oneDriveRetentionSelectionAvailability?.disabledReason)
+            #expect(row.button.toolTip == row.button.accessibilityHelp())
+            #expect(!row.button.accessibilityPerformPress())
+        }
+        let previous = open.panel.navigation.focused
+        #expect(previous?.isEnabled != false && !keep.button.keyboardFocused)
+        try open.key("", code: 125)
+        if open.panel.navigation.focused === previous { try open.key("", code: 126) }
+        #expect(open.panel.navigation.focused?.isEnabled == true && open.panel.navigation.focused !== previous)
+        // The provider's process census changes without a store publication.
+        provider.runningStateUnavailable = false
+        try await waitFor("unpublished process state recovers on the same controls") {
+            open.rows.allSatisfy { $0.button.window === open.window && $0.button.isAccessibilityEnabled() }
+        }
+        #expect(open.panel.isPresented && provider.calls.isEmpty)
+    }
+
+    @Test func openRetentionMenuRefusesReplacementDuringRefresh() async throws {
+        _ = NSApplication.shared
+        let suffix = UUID().uuidString, provider = RetentionCommandProvider()
+        let entry = source(suffix)
+        let replacement = source(suffix, identity: .init(device: 1, inode: 9_999, birthSeconds: 2, birthNanoseconds: 0))
+        let (store, loader) = try await setup(entry, provider: provider)
+        defer { store.cancelLoads(); provider.stop() }
+        await loader.set(.init(items: [replacement.item], directoryIdentity: entry.source.directoryIdentity))
+        store.refreshAfterActivation()
+        try #require(store.activeTab.isRefreshing)
+        let open = try OpenRetentionMenu(store, entry: entry)
+        defer { open.close() }
+        try await waitFor("replacement dismisses the original panel") {
+            !store.activeTab.isRefreshing && !open.panel.isPresented
+        }
+        store.setSelection([replacement.item.id], focusedID: replacement.item.id)
+        #expect(store.canChangeOneDriveRetention && !open.menu.snapshot.matches(store))
+        for row in open.rows {
+            #expect(!row.button.accessibilityPerformPress())
+            open.menu.performActionForItem(at: open.menu.index(of: row.item))
+        }
+        #expect(provider.calls.isEmpty && store.cloudCommandProgress == nil)
     }
 }

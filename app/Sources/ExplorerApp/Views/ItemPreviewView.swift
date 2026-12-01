@@ -154,6 +154,11 @@ struct PreviewRenderer: NSViewRepresentable {
             case .multiple, .unsupported: message("No preview available.", in: host)
             case .downloading: message("Downloading…", in: host, downloading: true)
             case .preparing: message("Preparing preview…", in: host)
+            case .pausedForRetention:
+                let resume = NSButton(title: "Resume Preview", target: self, action: #selector(resumePreview(_:)))
+                resume.bezelStyle = .rounded
+                resume.setAccessibilityIdentifier("preview-resume")
+                message("Preview is paused after Free Up Space. Resuming may download this file.", in: host, action: resume)
             case .failed(let error):
                 message(model.canRetry ? "Couldn’t download this file. \(error)" : "Couldn’t preview this file. \(error)",
                     in: host, retry: model.canRetry)
@@ -177,7 +182,8 @@ struct PreviewRenderer: NSViewRepresentable {
             footer?.setContentHuggingPriority(.required, for: .vertical)
             footer?.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
-        private func message(_ text: String, in host: NSView, retry: Bool = false, downloading: Bool = false) {
+        private func message(_ text: String, in host: NSView, retry: Bool = false, downloading: Bool = false,
+                             action: NSButton? = nil) {
             let label = NSTextField(wrappingLabelWithString: text)
             label.textColor = .secondaryLabelColor
             label.font = .systemFont(ofSize: 12.pt)
@@ -196,6 +202,7 @@ struct PreviewRenderer: NSViewRepresentable {
                 button.setAccessibilityIdentifier("preview-retry")
                 views.append(button)
             }
+            if let action { views.append(action) }
             let stack = NSStackView(views: views)
             stack.orientation = .vertical; stack.alignment = .centerX; stack.spacing = 12.pt
             stack.translatesAutoresizingMaskIntoConstraints = false
@@ -208,6 +215,7 @@ struct PreviewRenderer: NSViewRepresentable {
             ])
         }
         @objc private func retryDownload(_ sender: NSButton) { model.retry() }
+        @objc private func resumePreview(_ sender: NSButton) { model.resumePausedPreview() }
         func clear() {
             if ownership.clear() == nil { stopAndDetach() }
         }

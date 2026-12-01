@@ -105,10 +105,17 @@ public protocol OneDriveRetentionProviding: Sendable {
     var isBusy: Bool { get }
     func perform(_ action: OneDriveRetentionAction, on entry: TransferEntry,
                  control: TransferControl) async throws -> OneDriveRetentionOutcome
+    func perform(_ action: OneDriveRetentionAction, on entry: TransferEntry,
+                 control: TransferControl, requiringListedVersion: Bool) async throws -> OneDriveRetentionOutcome
 }
 
 public extension OneDriveRetentionProviding {
     var syncState: OneDriveSyncState { syncIsRunning ? .running : .stopped }
+    func perform(_ action: OneDriveRetentionAction, on entry: TransferEntry,
+                 control: TransferControl, requiringListedVersion: Bool) async throws -> OneDriveRetentionOutcome {
+        guard !requiringListedVersion else { throw OneDriveRetentionError.staleTarget }
+        return try await perform(action, on: entry, control: control)
+    }
 }
 
 /// Local trust and filesystem stamps used to scope a display-only history entry.
@@ -216,6 +223,11 @@ public final class OneDriveRetentionService: OneDriveRetentionProviding, @unchec
 
     public func perform(_ action: OneDriveRetentionAction, on entry: TransferEntry,
                         control: TransferControl) async throws -> OneDriveRetentionOutcome {
+        try await perform(action, on: entry, control: control, requiringListedVersion: false)
+    }
+
+    public func perform(_ action: OneDriveRetentionAction, on entry: TransferEntry,
+                        control: TransferControl, requiringListedVersion: Bool) async throws -> OneDriveRetentionOutcome {
         try Task.checkCancellation()
         guard slot.reserveExplicit() else { throw OneDriveRetentionError.busy }
         let attempt = OneDriveRetentionAttempt(control: control)
@@ -227,7 +239,8 @@ public final class OneDriveRetentionService: OneDriveRetentionProviding, @unchec
                 worker.async { [self] in
                     let result = Result {
                         try slot.enterExplicit(waitSeconds: priorityWaitSeconds, checkpoint: { try attempt.checkpoint(control) })
-                        return try execute(action, entry: entry, control: control, attempt: attempt)
+                        return try execute(action, entry: entry, control: control, attempt: attempt,
+                                           requiringListedVersion: requiringListedVersion)
                     }
                     slot.releaseExplicit()
                     attempt.finish(result)
@@ -302,7 +315,8 @@ public final class OneDriveRetentionService: OneDriveRetentionProviding, @unchec
     }
 
     private func execute(_ action: OneDriveRetentionAction, entry: TransferEntry,
-                         control: TransferControl, attempt: OneDriveRetentionAttempt) throws -> OneDriveRetentionOutcome {
+                         control: TransferControl, attempt: OneDriveRetentionAttempt,
+                         requiringListedVersion: Bool) throws -> OneDriveRetentionOutcome {
         let contentTarget = PhysicalContentTarget(entry)
         var application: OneDriveRetentionApplication?
         var last: OneDriveRetentionObservation?
@@ -322,6 +336,7 @@ public final class OneDriveRetentionService: OneDriveRetentionProviding, @unchec
             application = try environment.verifyApplication()
             guard Self.isCandidate(entry.item, homeURL: environment.homeURL) else { throw OneDriveRetentionError.unsupportedTarget }
             let target = try OneDriveRetentionTarget(entry)
+            if requiringListedVersion && !target.matchesListedStatusVersion { throw OneDriveRetentionError.staleTarget }
             let capturedMode = mode
             let checkpoint: @Sendable () throws -> Void = { [self] in
                 try attempt.checkpoint(control)

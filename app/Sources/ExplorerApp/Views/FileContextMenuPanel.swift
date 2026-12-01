@@ -838,6 +838,21 @@ class ContextMenuPanelController: NSObject {
         surface.panel.contentView = content
     }
 
+    fileprivate func updateButtons(for items: [NSMenuItem], enabled: Bool, help: String?) {
+        guard items.contains(where: { $0.isEnabled != enabled || $0.toolTip != help }) else { return }
+        // Setting a button's state reconciles its pointer. Its canonical item must already agree.
+        for item in items {
+            item.isEnabled = enabled
+            item.toolTip = help
+        }
+        for (item, button, _) in buttons where items.contains(item) {
+            if button.isEnabled != enabled { button.isEnabled = enabled }
+            button.toolTip = help ?? item.title
+            button.setAccessibilityHelp(help)
+        }
+        if navigation.reconcileDisabledFocus() { updateFocus() }
+    }
+
     private func updateFocus() {
         for (item, button, _) in buttons {
             button.commandHighlighted = (keyboardFocus && item === navigation.focused) || navigation.parents.contains(item)
@@ -902,6 +917,8 @@ class ContextMenuPanelController: NSObject {
 final class FileContextMenuPanelController: ContextMenuPanelController, @preconcurrency NSSharingServicePickerDelegate {
     let session: ContextMenuActionSession
     private var storeObservation: AnyCancellable?
+    private var storeRefreshScheduled = false
+    private var retentionRetry: Task<Void, Never>?
     private var sharingPicker: NSSharingServicePicker?
 
     init(controller: FileContextMenuController, menu: ContextCommandMenu, origin: NSView, point: NSPoint, keyboard: Bool,
@@ -938,16 +955,46 @@ final class FileContextMenuPanelController: ContextMenuPanelController, @preconc
     fileprivate override func didShow() {
         guard let store = session.controller?.store else { return }
         storeObservation = store.objectWillChange.sink { [weak self] in
+            guard let self, !self.storeRefreshScheduled else { return }
+            self.storeRefreshScheduled = true
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.isPresented, let store = self.session.controller?.store else { return }
-                if !self.session.menu.snapshot.matches(store) || store.isPerformingOperation || store.nameEdit != nil || store.isShowingRecovery {
-                    self.dismiss(reason: .replacement)
+                self?.storeRefreshScheduled = false
+                self?.refreshOpenMenu()
+            }
+        }
+        refreshOpenMenu()
+    }
+
+    private func refreshOpenMenu() {
+        guard isPresented, let store = session.controller?.store else { return }
+        let menu = session.menu
+        guard menu.snapshot.matches(store), !store.isPerformingOperation, store.nameEdit == nil,
+              !store.isShowingRecovery else { dismiss(reason: .replacement); return }
+        guard !menu.retentionItems.isEmpty else { return }
+        guard let availability = store.oneDriveRetentionSelectionAvailability else {
+            dismiss(reason: .replacement)
+            return
+        }
+        updateButtons(for: menu.retentionItems, enabled: availability.isEnabled, help: availability.disabledReason)
+        if !availability.shouldRetryInMenu {
+            retentionRetry?.cancel()
+            retentionRetry = nil
+        } else if retentionRetry == nil {
+            // Native child registration/completion can change the gate without a store notification.
+            // Keep the finished task until this transient state clears so updates cannot rearm polling.
+            retentionRetry = Task { [weak self] in
+                for delay in [125, 250, 500, 1000, 1500] {
+                    do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                    guard let self, self.isPresented else { return }
+                    self.refreshOpenMenu()
                 }
             }
         }
     }
 
     override func dismiss(reason: DismissReason) {
+        retentionRetry?.cancel()
+        retentionRetry = nil
         storeObservation = nil
         if reason != .command { session.cancel() }
         super.dismiss(reason: reason)

@@ -126,6 +126,7 @@ struct ContextMenuSnapshot {
 final class ContextCommandMenu: NSMenu {
     let snapshot: ContextMenuSnapshot
     var bindings: [ContextMenuBinding] = []
+    var retentionItems: [NSMenuItem] = []
     weak var nativeShareItem: NSMenuItem?
     init(title: String = "", snapshot: ContextMenuSnapshot) {
         self.snapshot = snapshot
@@ -141,17 +142,17 @@ final class ContextMenuBinding: NSObject {
     private weak var item: NSMenuItem?
     private let snapshot: ContextMenuSnapshot
     private let selector: Selector
-    private let initiallyEnabled: Bool
+    private let mayEnable: Bool
     private let enabled: (ExplorerStore, NSMenuItem) -> Bool
 
     init(controller: FileContextMenuController, menu: ContextCommandMenu, item: NSMenuItem, selector: Selector,
-         enabled: @escaping (ExplorerStore, NSMenuItem) -> Bool) {
+         updatesWhileOpen: Bool, enabled: @escaping (ExplorerStore, NSMenuItem) -> Bool) {
         self.controller = controller
         self.menu = menu
         self.item = item
         snapshot = menu.snapshot
         self.selector = selector
-        initiallyEnabled = item.isEnabled
+        mayEnable = item.isEnabled || updatesWhileOpen
         self.enabled = enabled
     }
 
@@ -166,7 +167,7 @@ final class ContextMenuBinding: NSObject {
     }
 
     func isEnabled(_ sender: NSMenuItem, in store: ExplorerStore) -> Bool {
-        sender === item && initiallyEnabled && sender.isEnabled && enabled(store, sender)
+        sender === item && mayEnable && sender.isEnabled && enabled(store, sender)
     }
 
     @objc func invokeContextCommand(_ sender: NSMenuItem) {
@@ -275,6 +276,19 @@ final class ContextMenuNavigation {
     var enabledItems: [NSMenuItem] {
         ((activeColumn == 0 ? rowItems : []) + bodyItems(at: activeColumn))
             .filter { !$0.isSeparatorItem && $0.isEnabled }
+    }
+
+    /// If a live command becomes disabled, keep arrow navigation on an enabled neighbor.
+    func reconcileDisabledFocus() -> Bool {
+        guard let focused, !focused.isEnabled else { return false }
+        let items = (activeColumn == 0 ? rowItems : []) + bodyItems(at: activeColumn)
+        guard let index = items.firstIndex(of: focused) else {
+            self.focused = nil
+            return true
+        }
+        self.focused = items.enumerated().filter { $0.element.isEnabled && !$0.element.isSeparatorItem }
+            .min { abs($0.offset - index) < abs($1.offset - index) }?.element
+        return true
     }
 
     func hover(_ item: NSMenuItem) {
