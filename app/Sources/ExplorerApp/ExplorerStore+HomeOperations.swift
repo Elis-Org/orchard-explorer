@@ -69,6 +69,20 @@ extension ExplorerStore {
         return homeDestinationEntries
     }
 
+    /// Navigation can open a folder and one of its descendants together. The
+    /// transfer relationship check on homeOperationEntries applies to writes.
+    func homeOpenItems(for home: HomeFileMenuOrigin) -> [FileItem]? {
+        guard isCommandIdle, home.matches(self), home.selection.selectedUniqueCount > 1,
+              let entries = homeDestinationEntries, entries.count == home.selection.selectedUniqueCount else { return nil }
+        let items = entries.map(\.item)
+        // Tag-row navigation requires the represented entry itself; a Recent
+        // link instead represents the document that was opened through it.
+        let fromTags = home.clicked?.row.recent == nil
+        guard items.allSatisfy({ BrowsingPresentation.isPhysical($0) && FileActivationTarget($0).canOpen
+            && !(fromTags && $0.isSymbolicLink) }) else { return nil }
+        return items
+    }
+
     private var homeDestinationEntries: [TransferEntry]? {
         guard let origin = homeFileOperations.origin, isHomeOperationOriginCurrent(origin),
               let prepared = homeFileOperations.prepared, agreesWithVisibleProofs(prepared.byPath, origin: origin) else { return nil }

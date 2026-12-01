@@ -144,25 +144,30 @@ final class RecentDocumentStore: ObservableObject {
     }
 
     func remove(_ document: RecentDocument) {
-        guard contains(document), let shown = entries.first(where: { $0.id == document.id }) else { return }
-        suppress(document, shown: shown, includingIndexedIdentity: true)
-        commitRemovals()
+        remove([document])
+    }
+
+    @discardableResult
+    func remove(_ documents: [RecentDocument]) -> Bool {
+        guard !documents.isEmpty, documents.allSatisfy(contains) else { return false }
+        let ids = Set(documents.map(\.id))
+        commitRemovals(entries.filter { ids.contains($0.id) }, includingIndexedIdentity: true)
+        return true
     }
 
     /// A filesystem command retires only the source that actually left. A
     /// separate indexed replacement at the same path keeps its own identity.
     func retireDeparted(_ entries: [TransferEntry], represented: [Data: RecentDocument]) {
         guard !entries.isEmpty, let byPath = HomeFileOperationSampler.indexedEntries(entries) else { return }
-        var changed = false
+        var departed: [RecentDocument] = []
         for (path, entry) in byPath {
             let recorded = verifiedSources[path]
             let sameSource = recorded.map { contains($0.0) && HomeFileOperationSampler.agrees($0.1, entry) } == true
             guard let shown = self.entries.first(where: { HomeFileLocations.pathKey($0.url) == path }),
                   shown.identity == entry.item.identity || sameSource || represented[path].map(contains) == true else { continue }
-            suppress(shown, shown: shown, includingIndexedIdentity: false)
-            changed = true
+            departed.append(shown)
         }
-        if changed { commitRemovals() }
+        if !departed.isEmpty { commitRemovals(departed, includingIndexedIdentity: false) }
         departedSources.send(entries)
     }
 
@@ -175,21 +180,31 @@ final class RecentDocumentStore: ObservableObject {
         }
     }
 
-    private func suppress(_ document: RecentDocument, shown: RecentDocument, includingIndexedIdentity: Bool) {
-        let pathKey = Self.pathKey(document.id)
-        let observed = indexed[document.id]
-        let cutoff = max(Date(), shown.openedAt, observed?.openedAt ?? .distantPast)
-        var identities = [RecentIdentity(document)]
-        if includingIndexedIdentity, let observed, !identities.contains(RecentIdentity(observed)) { identities.append(RecentIdentity(observed)) }
-        suppressions[pathKey] = Suppression(pathKey: pathKey, identities: identities, through: cutoff)
-        if suppressions.count > Self.limit,
-           let oldest = suppressions.values.min(by: { ($0.through, $0.pathKey) < ($1.through, $1.pathKey) }) {
-            suppressions.removeValue(forKey: oldest.pathKey)
+    private func commitRemovals(_ documents: [RecentDocument], includingIndexedIdentity: Bool) {
+        let now = Date()
+        var removedKeys = Set<String>()
+        for document in documents {
+            let pathKey = Self.pathKey(document.id)
+            let observed = indexed[document.id]
+            let cutoff = max(now, document.openedAt, observed?.openedAt ?? .distantPast)
+            var identities = [RecentIdentity(document)]
+            if includingIndexedIdentity, let observed {
+                let indexedIdentity = RecentIdentity(observed)
+                if !identities.contains(indexedIdentity) { identities.append(indexedIdentity) }
+            }
+            suppressions[pathKey] = Suppression(pathKey: pathKey, identities: identities, through: cutoff)
+            removedKeys.insert(pathKey)
         }
-        accepted.removeAll { $0.id == document.id }
-    }
-
-    private func commitRemovals() {
+        // An old indexed use can have a future timestamp. Keep this
+        // removal intact when choosing which older suppressions to discard.
+        let excess = suppressions.count - Self.limit
+        if excess > 0 {
+            let older = suppressions.values.filter { !removedKeys.contains($0.pathKey) }
+                .sorted { ($0.through, $0.pathKey) < ($1.through, $1.pathKey) }
+            for entry in older.prefix(excess) { suppressions.removeValue(forKey: entry.pathKey) }
+        }
+        let ids = Set(documents.map(\.id))
+        accepted.removeAll { ids.contains($0.id) }
         persistAccepted()
         persistSuppressions()
         rebuild()

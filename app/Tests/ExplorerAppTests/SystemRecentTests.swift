@@ -1,3 +1,4 @@
+import AppKit
 import ExplorerCore
 import Foundation
 import Testing
@@ -96,6 +97,87 @@ struct SystemRecentTests {
         recent.replaceSystemRecents([])
         #expect(recent.entries.first?.url == file)
         #expect(recent.entries.first?.identity != original.identity)
+    }
+
+    @Test func batchRemovalValidatesDuplicateIdentitiesBeforeDeduplicatingPaths() {
+        let history = RecentDocumentStore()
+        let original = document("Original.txt", inode: 1, used: .distantPast)
+        let peer = document("Peer.txt", inode: 2, used: .distantPast)
+        let conflict = document("Original.txt", inode: 3, used: .distantPast)
+        let survivor = document("Unselected.txt", inode: 4, used: .distantPast)
+        let snapshot = [original, peer, survivor]
+        history.replaceSystemRecents(snapshot)
+        let before = history.entries
+
+        for mixed in [[original, peer, conflict], [conflict, peer, original]] {
+            #expect(!history.remove(mixed))
+            history.replaceSystemRecents(snapshot)
+            #expect(history.entries == before)
+        }
+        #expect(history.remove([original, peer, original]))
+        history.replaceSystemRecents(snapshot)
+        #expect(history.entries == [survivor])
+    }
+
+    @Test(arguments: [2, 99])
+    func batchRemovalKeepsNewSuppressionsWhenOlderIndexUsesAreFutureDated(selectionCount: Int) async throws {
+        _ = NSApplication.shared
+        let limit = RecentDocumentStore.limit
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let source = IndexSource()
+        var queryBudgets: [Int] = []
+        let history = RecentDocumentStore(defaults: defaults, systemSnapshots: { count in
+            queryBudgets.append(count)
+            return source.snapshots()
+        })
+        let future = Date().addingTimeInterval(86_400)
+        let olderRemovals = (0..<limit).map { index in
+            document("Previous-\(index).txt", inode: UInt64(index + 1),
+                     used: future.addingTimeInterval(Double(index)))
+        }
+        history.replaceSystemRecents(olderRemovals)
+        for entry in olderRemovals { history.remove(entry) }
+        try #require(history.entries.isEmpty)
+        let selected = (0..<selectionCount).map { index in
+            document("Selected-\(index).txt", inode: UInt64(limit + index + 1), used: Date().addingTimeInterval(-60))
+        }
+        let survivor = document("Unselected.txt", inode: UInt64(limit + selectionCount + 1), used: Date())
+        let snapshot = olderRemovals + selected + [survivor]
+        history.replaceSystemRecents(snapshot)
+        try #require(Set(history.entries.map(\.id)) == Set((selected + [survivor]).map(\.id)))
+        let observing = Task { await history.observeSystemRecents() }
+        defer { observing.cancel() }
+        try await p18Wait { queryBudgets == [limit] }
+
+        let store = ExplorerStore(initialURL: BrowserPage.home.url, recentDocuments: history)
+        defer { store.cancelLoads() }
+        store.readHomeOperationEntry = { _ in throw CocoaError(.fileNoSuchFile) }
+        let scope = try #require(store.homeResultScope)
+        let rows = (selected + [survivor]).map { HomeResultRow(recent: $0) }
+        store.replaceHomeResults(rows, in: scope)
+        store.selectHomeResult(rows[0], in: scope)
+        let lastSelected = rows[selectionCount - 1]
+        store.selectHomeResult(lastSelected, in: scope, extending: true)
+        let origin = try #require(HomeFileMenuOrigin(store: store, row: lastSelected))
+        try #require(origin.selection.occurrences.count == selectionCount)
+        await store.finishHomeSelectionPreparation(for: origin.selection)
+        let controller = FileContextMenuController(store: store)
+        let menu = try #require(controller.menu(for: origin))
+        let remove = try #require(menu.item(withTitle: "Remove from Recent"))
+        let session = ContextMenuActionSession(menu: menu, controller: controller)
+        try #require(session.activate(remove))
+        try await p18Wait { session.state == .completed }
+
+        #expect(queryBudgets == [limit, limit])
+        let restored = RecentDocumentStore(defaults: defaults)
+        for candidate in [history, restored] {
+            candidate.replaceSystemRecents(snapshot)
+            #expect(selected.allSatisfy { !candidate.contains($0) })
+            #expect(candidate.contains(survivor))
+            #expect(olderRemovals.filter { candidate.contains($0) }.count == selected.count)
+        }
     }
 
     @Test func suppressionSurvivesRepeatedSnapshotsButAllowsAnIndependentFileAtTheSamePath() throws {

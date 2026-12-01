@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ExplorerCore
 import Testing
 @testable import ExplorerApp
@@ -95,6 +96,81 @@ struct HomeSharedMenuTests {
         #expect(recentMenu.item(withTitle: "Remove from Recent") != nil)
         #expect(tagMenu.item(withTitle: "Remove from Recent") == nil)
         #expect(!recentMenu.snapshot.matches(store))
+    }
+
+    @Test(arguments: ["remove", "selectionChanged", "historyReplaced"])
+    func removeFromRecentUsesTheCapturedSelection(_ scenario: String) async throws {
+        _ = NSApplication.shared
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let firstURL = root.appendingPathComponent("First.txt")
+        let secondURL = root.appendingPathComponent("Second.txt")
+        let aliasURL = root.appendingPathComponent("Other name.txt")
+        let oldURL = root.appendingPathComponent("Previous second.txt")
+        try Data("first".utf8).write(to: firstURL)
+        try files.linkItem(at: firstURL, to: aliasURL)
+        try Data("second".utf8).write(to: secondURL)
+        let first = try #require(await RecentDocument.sample(firstURL))
+        let second = try #require(await RecentDocument.sample(secondURL))
+        let alias = try #require(await RecentDocument.sample(aliasURL))
+        try #require(first.identity == alias.identity && first.id != alias.id)
+
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let history = RecentDocumentStore(defaults: defaults)
+        history.record([first, alias], excluding: [])
+        history.replaceSystemRecents([second])
+        let store = ExplorerStore(initialURL: BrowserPage.home.url, recentDocuments: history)
+        defer { store.cancelLoads() }
+        let scope = try #require(store.homeResultScope)
+        let rows = [first, second, alias].map { HomeResultRow(recent: $0) }
+        store.replaceHomeResults(rows, in: scope)
+        store.selectHomeResult(rows[0], in: scope)
+        store.selectHomeResult(rows[1], in: scope, toggling: true)
+        // Removing history must work even if one selected file has been replaced.
+        try files.moveItem(at: secondURL, to: oldURL)
+        try Data("replacement".utf8).write(to: secondURL)
+        let replacement = try #require(await RecentDocument.sample(secondURL))
+        try #require(replacement.identity != second.identity)
+        let invocation = try #require(HomeFileMenuOrigin(store: store, row: rows[0]))
+        try #require(invocation.selection.occurrences.map(\.row.id) == [rows[0].id, rows[1].id])
+        await store.finishHomeSelectionPreparation(for: invocation.selection)
+        let controller = FileContextMenuController(store: store)
+        let menu = try #require(controller.menu(for: invocation))
+        let remove = try #require(menu.items.first { $0.identifier?.rawValue == "context-removeFromRecent" })
+        let session = ContextMenuActionSession(menu: menu, controller: controller)
+        var published: [Set<String>] = []
+        let observation = history.$entries.dropFirst().sink { published.append(Set($0.map(\.id))) }
+        defer { observation.cancel() }
+
+        try #require(session.activate(remove))
+        switch scenario {
+        case "selectionChanged": store.selectHomeResult(rows[2], in: scope)
+        case "historyReplaced": history.record([replacement], excluding: [])
+        default: break
+        }
+        try await p18Wait { session.state == .completed || session.state == .cancelled }
+        if scenario == "remove" {
+            #expect(session.state == .completed)
+            #expect(published == [Set([alias.id])])
+            #expect(history.entries.map(\.id) == [alias.id])
+            let restored = RecentDocumentStore(defaults: defaults)
+            restored.replaceSystemRecents([first, second])
+            #expect(restored.entries.map(\.id) == [alias.id])
+            restored.replaceSystemRecents([replacement])
+            #expect(restored.contains(replacement))
+        } else {
+            #expect(session.state == .cancelled)
+            #expect(history.contains(first) && history.contains(alias))
+            #expect(history.contains(scenario == "historyReplaced" ? replacement : second))
+        }
+        #expect(try Data(contentsOf: firstURL) == Data("first".utf8))
+        #expect(try Data(contentsOf: aliasURL) == Data("first".utf8))
+        #expect(try Data(contentsOf: secondURL) == Data("replacement".utf8))
+        #expect(try Data(contentsOf: oldURL) == Data("second".utf8))
     }
 
     @Test func removingStaleRecentHistoryKeepsTheReplacementFile() async throws {

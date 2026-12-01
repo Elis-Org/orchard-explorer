@@ -84,9 +84,11 @@ extension ExplorerStore {
         }
     }
 
-    func removeHomeRecent(_ row: HomeResultRow, in scope: HomeResultScope) {
-        guard isCommandIdle, homeResultMembership(row, in: scope) != nil, let recent = row.recent else { return }
-        recentDocuments.remove(recent)
+    func removeHomeRecents(from home: HomeFileMenuOrigin) {
+        guard isCommandIdle, home.clicked?.row.recent != nil, home.matches(self) else { return }
+        let documents = home.selection.occurrences.compactMap { $0.row.recent }
+        guard documents.count == home.selection.occurrences.count else { return }
+        recentDocuments.remove(documents)
     }
 
     var homeInspectorTargets: [HomeResultTarget]? {
