@@ -1,6 +1,6 @@
 # Build and install Orchard Explorer
 
-Orchard Explorer is distributed as source. These steps build the app on your Mac and install it in Applications.
+For a prebuilt app, download **Orchard-Explorer-macOS-arm64.zip** from a [GitHub release](https://github.com/Elis-Org/orchard-explorer/releases) and follow that release’s first-launch instructions. These Apple silicon builds are unnotarized. To build the app yourself, follow the steps below.
 
 ## What you need
 
