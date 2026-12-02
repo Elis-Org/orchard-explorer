@@ -1,0 +1,112 @@
+name: macOS release
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - '.github/workflows/macos-release.yml'
+      - '.github/scripts/publish-release.cjs'
+      - 'app/build.sh'
+      - 'app/Package.*'
+      - 'app/Resources/**'
+      - 'app/ThirdPartyNotices/**'
+      - 'LICENSE'
+
+permissions: {}
+
+env:
+  ARCHIVE: Orchard-Explorer-macOS-arm64.zip
+
+jobs:
+  build:
+    name: Build Apple silicon ZIP
+    runs-on: xcode-27
+    permissions:
+      contents: read
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+      minimum_os: ${{ steps.package.outputs.minimum_os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build the release app
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          swift --version | tee "$RUNNER_TEMP/swift-version"
+          grep -Eq 'Swift version 6\.4([.[:space:]]|$)' "$RUNNER_TEMP/swift-version"
+          swift package --package-path app --force-resolved-versions resolve
+          bash app/build.sh release
+          git diff --exit-code -- app/Package.resolved
+
+      - name: Package and verify the app
+        id: package
+        run: |
+          set -euo pipefail
+          bundle='Orchard Explorer.app'
+          executable='Contents/MacOS/Orchard Explorer'
+          ditto -c -k --norsrc --keepParent "app/dist/$bundle" "$ARCHIVE"
+          unzip -Z1 "$ARCHIVE" | awk '/(^|\/)\.\.(\/|$)/ || !/^Orchard Explorer\.app\// {exit 1}'
+
+          extracted="$(mktemp -d)/$bundle"
+          ditto -x -k "$ARCHIVE" "$(dirname "$extracted")"
+          test -x "$extracted/$executable"
+          test "$(lipo -archs "$extracted/$executable")" = arm64
+          cmp "app/dist/$bundle/$executable" "$extracted/$executable"
+          codesign --verify --strict --verbose=2 "$extracted"
+          minimum_os="$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$extracted/Contents/Info.plist")"
+          test "$(vtool -show-build "$extracted/$executable" | awk '$1 == "minos" {print $2}')" = "$minimum_os"
+          version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$extracted/Contents/Info.plist")"
+          echo "Packaged Orchard Explorer $version for Apple silicon, macOS $minimum_os+ ($GITHUB_REF_NAME at $GITHUB_SHA)"
+          echo "minimum_os=$minimum_os" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(shasum -a 256 "$ARCHIVE" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.ARCHIVE }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Attach ZIP and first-launch instructions
+    if: github.event_name == 'release' && github.event.action == 'published'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: macos-release-${{ github.event.release.id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: ${{ runner.temp }}
+          skip-decompress: true
+
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ZIP_SHA256: ${{ needs.build.outputs.sha256 }}
+          MINIMUM_OS: ${{ needs.build.outputs.minimum_os }}
+        with:
+          script: |
+            const publish = require('./.github/scripts/publish-release.cjs');
+            await publish({
+              github, context,
+              archivePath: require('node:path').join(process.env.RUNNER_TEMP, process.env.ARCHIVE),
+              expectedDigest: process.env.ZIP_SHA256,
+              minimumOS: process.env.MINIMUM_OS,
+            });

@@ -28,3 +28,11 @@ The filesystem and archive code lives in `app/Sources/ExplorerCore`, and the nat
 3. Open a pull request against `main` for review by the project’s code owner, `@EliPulsifer`. Describe the behavior change, the checks you ran, and anything you could not verify.
 
 For a bug report, include the macOS version, the steps that reproduce the problem, and the expected and actual result. For file operations, identify whether the location is a regular folder, a ZIP, or a cloud provider. Use synthetic filenames in examples and screenshots.
+
+## Publish a Mac download
+
+Publish a release or prerelease from GitHub’s **Releases** page. Choose a tag whose commit includes the macOS release workflow. Finish editing your release notes before publishing and wait for the workflow to finish before editing them again. It builds the tagged commit, attaches the Apple silicon ZIP and appends the first-launch instructions.
+
+A draft or a bare tag does not start the build. If another workflow publishes the release, use credentials that can trigger Actions. GitHub suppresses release events created with the default workflow token. The workflow attaches the ZIP after publication and therefore requires mutable releases.
+
+If publication fails after the build, choose **Re-run failed jobs** within seven days to reuse the verified ZIP. The workflow preserves an existing download and reports a conflict if its contents differ.
