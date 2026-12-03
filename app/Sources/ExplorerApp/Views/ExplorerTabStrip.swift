@@ -14,6 +14,15 @@ private enum TabStripPalette {
     }
 }
 
+private enum TabLayout {
+    static var width: CGFloat { 220.pt }
+    static var spacing: CGFloat { 3.pt }
+    static var closeWidth: CGFloat { 27.pt }
+    static var trailingInset: CGFloat { 4.pt }
+    static var height: CGFloat { 31.pt }
+    static var handleWidth: CGFloat { width - closeWidth - trailingInset }
+}
+
 // UI-TAB-001/002, FR-TAB-001/003/007/008; AT-UITAB-001/002,
 // AT-TAB-001/003/007/008. EV-0373 + paired EV-0374 establish the menu states;
 // EV-0379 and EV-0386 establish duplication and detached-window outcomes.
@@ -23,7 +32,7 @@ struct ExplorerTabStrip: View {
 
     private var compact: Bool { width < 300.pt }
     private var stripWidth: CGFloat {
-        min(CGFloat(store.tabs.count) * 223.pt, max(0, width - 126.pt))
+        min(CGFloat(store.tabs.count) * (TabLayout.width + TabLayout.spacing), max(0, width - 126.pt))
     }
 
     var body: some View {
@@ -33,7 +42,7 @@ struct ExplorerTabStrip: View {
             if !compact {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 3.pt) {
+                        HStack(spacing: TabLayout.spacing) {
                             ForEach(store.tabs) { tab in
                                 HStack(spacing: 0) {
                                     TabDragHandle(store: store, tab: tab)
@@ -41,15 +50,15 @@ struct ExplorerTabStrip: View {
                                         Image(systemName: "xmark")
                                             .font(.system(size: 9.pt))
                                             .foregroundStyle(.secondary)
-                                            .frame(width: 27.pt, height: 28.pt)
+                                            .frame(width: TabLayout.closeWidth, height: 28.pt)
                                             .contentShape(Rectangle())
                                     }
                                     .buttonStyle(ChromeButtonStyle())
                                     .accessibilityLabel("Close tab \(tab.title)")
                                     .help("Close tab (⌘W)")
                                 }
-                                .padding(.trailing, 4.pt)
-                                .frame(width: 220.pt, height: 31.pt)
+                                .padding(.trailing, TabLayout.trailingInset)
+                                .frame(width: TabLayout.width, height: TabLayout.height)
                                 .background(tab.id == store.activeTabID ? Color(nsColor: TabStripPalette.active) : Color.clear)
                                 .clipShape(UnevenRoundedRectangle(topLeadingRadius: 7.pt, topTrailingRadius: 7.pt))
                                 .id(tab.id)
@@ -98,6 +107,12 @@ private struct TabDragHandle: NSViewRepresentable {
     let tab: BrowserTab
 
     func makeCoordinator() -> Coordinator { Coordinator(store: store) }
+
+    // The full NSButton title must not expand its hit region across the close
+    // controls. Drawing already truncates the title within the handle's bounds.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: TabDragButton, context: Context) -> CGSize? {
+        CGSize(width: TabLayout.handleWidth, height: TabLayout.height)
+    }
 
     func makeNSView(context: Context) -> TabDragButton {
         let button = TabDragButton()
