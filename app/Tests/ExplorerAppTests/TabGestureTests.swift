@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import ExplorerApp
 import ExplorerCore
@@ -66,6 +67,61 @@ private final class TabGestureHarness {
 @Suite(.serialized)
 @MainActor
 final class TabGestureTests {
+    @Test
+    func longTitleStaysInsideItsTabAndLeavesCloseTargetsClear() async throws {
+        _ = NSApplication.shared
+        let root = URL(fileURLWithPath: "/tmp/Left", isDirectory: true)
+        let store = ExplorerStore(initialURL: root, loader: GestureDirectoryLoader(), homeURL: root)
+        store.openTab(at: root.appendingPathComponent("Middle", isDirectory: true))
+        let middleID = store.activeTabID
+        store.openTab(at: root.appendingPathComponent("Right", isDirectory: true))
+        store.activateTab(middleID)
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900.pt, height: 80.pt),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: ExplorerTabStrip(store: store, width: 900.pt))
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+            store.cancelLoads()
+        }
+        window.orderFront(nil)
+        host.layoutSubtreeIfNeeded()
+
+        func handles(in view: NSView) -> [TabDragButton] {
+            if let button = view as? TabDragButton { return [button] }
+            return view.subviews.flatMap { handles(in: $0) }
+        }
+
+        for title in [String(repeating: "0123456789abcdef", count: 6), "Short"] {
+            store.navigate(to: root.appendingPathComponent(title, isDirectory: true))
+            // Wait for SwiftUI to propagate navigation into the native button.
+            for _ in 0..<100 {
+                host.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                if handles(in: host).contains(where: { $0.tabID == middleID && $0.title == title }) { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let buttons = handles(in: host)
+            let frames = try store.tabs.map { tab in
+                let button = try #require(buttons.first { $0.tabID == tab.id })
+                if tab.id == middleID { try #require(button.title == title) }
+                return button.convert(button.bounds, to: host)
+            }
+            for (index, frame) in frames.enumerated() {
+                let start = frames[0].minX + CGFloat(index) * 223.pt
+                #expect(abs(frame.minX - start) <= 1)
+                #expect(abs(frame.width - 189.pt) <= 1)
+                // Test the intended close target independently of any handle overflow.
+                let point = NSPoint(x: start + 202.5.pt, y: frame.midY)
+                let hit = try #require(host.hitTest(host.convert(point, to: host.superview)))
+                #expect(!(hit is TabDragButton))
+            }
+        }
+    }
+
     @Test
     func nativeTabMenuUsesArtworkForCommandsAndLeavesBulkCloseUnadorned() throws {
         let harness = TabGestureHarness()
