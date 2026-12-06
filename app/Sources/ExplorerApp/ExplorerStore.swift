@@ -3940,8 +3940,12 @@ final class ExplorerStore: ObservableObject {
         load(tabID: tabID, history: history, preserveSelection: true, endsSearch: true)
     }
 
+    private var canNavigate: Bool {
+        finderTagEditor == nil && shortcutDraft == nil && !isPerformingOperation && !isShowingRecovery
+    }
+
     private func prepareForNavigation() -> Bool {
-        guard finderTagEditor == nil, shortcutDraft == nil, !isPerformingOperation, !isShowingRecovery else { return false }
+        guard canNavigate else { return false }
         if pendingHomeDestination != nil { cancelHomeDestination() }
         cancelRecentOpen()
         invalidateCloudCommandForNewIntent(clearBarrier: true)
@@ -4237,7 +4241,18 @@ final class ExplorerStore: ObservableObject {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         for other in tabs.dropFirst(index + 1).map(\.id) { closeTab(other) }
     }
-    func canDetachTab(_ id: UUID) -> Bool { !isPerformingOperation && tabs.count > 1 && tabs.contains(where: { $0.id == id }) }
+    func canDetachTab(_ id: UUID) -> Bool { canNavigate && tabs.count > 1 && tabs.contains(where: { $0.id == id }) }
+
+    /// Move the live value in one publication. Loads, history and selection belong to its ID.
+    func moveTab(_ id: UUID, to index: Int) {
+        guard canNavigate, tabs.indices.contains(index),
+              let source = tabs.firstIndex(where: { $0.id == id }), source != index else { return }
+        var ordered = tabs
+        let tab = ordered.remove(at: source)
+        ordered.insert(tab, at: index)
+        tabs = ordered
+    }
+
     /// FR-TAB-008 / EV-0386 / AT-TAB-008: move the committed tab state to its own window.
     /// Pending reads are invalidated; the receiving store re-reads the committed location.
     func detachTab(_ id: UUID, at point: NSPoint? = nil) {

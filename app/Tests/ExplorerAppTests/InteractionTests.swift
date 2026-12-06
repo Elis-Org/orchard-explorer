@@ -310,19 +310,17 @@ final class InteractionTests {
         #expect(minimal.navigationButtonWidth * 4 <= minimal.width)
     }
 
-    /// FR-TAB-008 / EV-0386 / AT-TAB-008; cancellation/release gating is native policy.
     @Test
-    func tabDragRequiresAnUncancelledObservedReleaseOutsideSourceWindow() {
-        let window = NSRect(x: 100, y: 100, width: 1127, height: 635)
-        let outside = NSPoint(x: 1400, y: 350)
-        let inside = NSPoint(x: 500, y: 350)
-        #expect(TabDetachDecision.shouldDetach(didRelease: true, cancelled: false,
-                                             releasePoint: outside, sourceFrame: window))
-        #expect(!TabDetachDecision.shouldDetach(didRelease: true, cancelled: false,
-                                              releasePoint: inside, sourceFrame: window))
-        #expect(!TabDetachDecision.shouldDetach(didRelease: true, cancelled: true,
-                                              releasePoint: outside, sourceFrame: window))
-        #expect(!TabDetachDecision.shouldDetach(didRelease: false, cancelled: false,
-                                              releasePoint: outside, sourceFrame: window))
+    func tabDragPreviewShiftsOnlyCrossedNeighborsAndClampsToTheRow() {
+        let ids = [UUID(), UUID(), UUID(), UUID()]
+        var preview = TabDragPreview(order: ids, source: 1)
+        #expect(preview.destination(displacement: 80.pt, inRow: true) == .slot(1))
+        #expect(preview.destination(displacement: -500.pt, inRow: true) == .slot(0))
+        preview.target = preview.destination(displacement: 900.pt, inRow: true)
+        #expect(preview.target == .slot(3))
+        #expect(ids.map { preview.offset(for: $0) } == [0, 0, -223.pt, -223.pt])
+        preview.target = preview.destination(displacement: 900.pt, inRow: false)
+        #expect(preview.target == .newWindow)
+        #expect(ids.allSatisfy { preview.offset(for: $0) == 0 })
     }
 }
