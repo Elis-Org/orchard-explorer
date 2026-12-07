@@ -29,6 +29,11 @@ private enum TabLayout {
 struct ExplorerTabStrip: View {
     @ObservedObject var store: ExplorerStore
     let width: CGFloat
+    private final class DragState: ObservableObject {
+        @Published var preview: TabDragPreview?
+    }
+    @StateObject private var drag = DragState()
+    private var preview: TabDragPreview? { drag.preview }
 
     private var compact: Bool { width < 300.pt }
     private var stripWidth: CGFloat {
@@ -45,7 +50,7 @@ struct ExplorerTabStrip: View {
                         HStack(spacing: TabLayout.spacing) {
                             ForEach(store.tabs) { tab in
                                 HStack(spacing: 0) {
-                                    TabDragHandle(store: store, tab: tab)
+                                    TabDragHandle(store: store, tab: tab, preview: $drag.preview)
                                     Button { store.closeTab(tab.id) } label: {
                                         Image(systemName: "xmark")
                                             .font(.system(size: 9.pt))
@@ -61,12 +66,19 @@ struct ExplorerTabStrip: View {
                                 .frame(width: TabLayout.width, height: TabLayout.height)
                                 .background(tab.id == store.activeTabID ? Color(nsColor: TabStripPalette.active) : Color.clear)
                                 .clipShape(UnevenRoundedRectangle(topLeadingRadius: 7.pt, topTrailingRadius: 7.pt))
+                                .opacity(preview?.hides(tab.id) == true ? 0 : 1)
+                                .offset(x: preview?.offset(for: tab.id) ?? 0)
                                 .id(tab.id)
                             }
                         }
                         .padding(.top, 7.pt)
                     }
-                    .onChange(of: store.activeTabID) { _, id in proxy.scrollTo(id, anchor: .center) }
+                    .onChange(of: store.activeTabID) { _, id in
+                        if preview == nil { proxy.scrollTo(id, anchor: .center) }
+                    }
+                    .onChange(of: preview == nil) { _, finished in
+                        if finished { proxy.scrollTo(store.activeTabID, anchor: .center) }
+                    }
                     .onChange(of: width) { _, _ in proxy.scrollTo(store.activeTabID, anchor: .center) }
                 }
                 .frame(width: stripWidth, height: 38.pt)
@@ -91,13 +103,64 @@ struct ExplorerTabStrip: View {
     }
 }
 
-/// A release outside the source window tears off a tab on macOS. The Windows
-/// trace does not establish a drag threshold, a reorder policy, or cancellation.
-/// Requiring an observed mouse-up prevents Escape or a lost gesture from
-/// being mistaken for a successful tear-off.
-enum TabDetachDecision {
-    static func shouldDetach(didRelease: Bool, cancelled: Bool, releasePoint: NSPoint, sourceFrame: NSRect) -> Bool {
-        didRelease && !cancelled && !sourceFrame.contains(releasePoint)
+/// Keep the captured handle in its original slot until release. Only its
+/// neighbors shift, so local pointer coordinates include any edge scrolling.
+struct TabDragPreview: Equatable {
+    enum Target: Equatable { case pressed, slot(Int), newWindow }
+    let order: [UUID]
+    let source: Int
+    var target: Target = .pressed
+    var id: UUID { order[source] }
+
+    func hides(_ tab: UUID) -> Bool { tab == id && target != .pressed }
+
+    func offset(for tab: UUID) -> CGFloat {
+        guard case .slot(let destination) = target, let index = order.firstIndex(of: tab) else { return 0 }
+        let pitch = TabLayout.width + TabLayout.spacing
+        if source < index && index <= destination { return -pitch }
+        if destination <= index && index < source { return pitch }
+        return 0
+    }
+
+    func destination(displacement: CGFloat, inRow: Bool) -> Target {
+        guard inRow else { return .newWindow }
+        let steps = Int((displacement / (TabLayout.width + TabLayout.spacing)).rounded())
+        return .slot(min(max(0, source + steps), order.count - 1))
+    }
+}
+
+/// A noninteractive copy travels beyond the scroll view and window bounds.
+@MainActor
+private final class TabDragPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init() {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: TabLayout.width, height: TabLayout.height),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        ignoresMouseEvents = true
+        collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        level = .floating
+        hasShadow = true
+        setAccessibilityElement(false)
+    }
+
+    func showTab(_ tab: BrowserTab, detaching: Bool) {
+        contentView = NSHostingView(rootView:
+            HStack(spacing: 7.pt) {
+                Image(nsImage: ExplorerIcons.locationIcon(tab.url))
+                    .resizable().frame(width: 18.pt, height: 18.pt)
+                Text(tab.title).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                if detaching { Image(systemName: "macwindow.badge.plus") }
+            }
+            .font(.system(size: 12.pt))
+            .padding(.horizontal, 9.pt)
+            .frame(width: TabLayout.width, height: TabLayout.height)
+            .background(Color(nsColor: TabStripPalette.active), in: RoundedRectangle(cornerRadius: 7.pt))
+            .accessibilityHidden(true))
     }
 }
 
@@ -105,6 +168,7 @@ enum TabDetachDecision {
 private struct TabDragHandle: NSViewRepresentable {
     @ObservedObject var store: ExplorerStore
     let tab: BrowserTab
+    @Binding var preview: TabDragPreview?
 
     func makeCoordinator() -> Coordinator { Coordinator(store: store) }
 
@@ -129,8 +193,9 @@ private struct TabDragHandle: NSViewRepresentable {
         button.tabID = tab.id
         button.title = tab.title
         button.isActiveTab = tab.id == store.activeTabID
-        button.toolTip = "\(BrowsingPresentation.path(tab.url))\nDrag outside this window to move the tab to a new window."
+        button.toolTip = "\(BrowsingPresentation.path(tab.url))\nDrag to reorder or pull away from the tab row to open a new window."
         button.configureFileDrop(store: store, tab: tab)
+        button.preview = $preview
         button.setAccessibilityRole(.radioButton)
         button.setAccessibilityLabel("Tab, \(tab.title)")
         button.setAccessibilityIdentifier("tab-\(tab.id.uuidString)")
@@ -165,19 +230,24 @@ private struct TabDragHandle: NSViewRepresentable {
 @MainActor
 final class TabDragButton: PointerHoverButton {
     weak var store: ExplorerStore? {
-        didSet { if oldValue !== store { dismissContextMenu() } }
+        didSet { if oldValue !== store { dismissContextMenu(); endPointerTracking() } }
     }
     var tabID = UUID() {
-        didSet { if oldValue != tabID { dismissContextMenu() } }
+        didSet { if oldValue != tabID { dismissContextMenu(); endPointerTracking() } }
     }
     private var contextMenu: ContextMenuPanelController?
     var isActiveTab = false
-    private var mouseDownPoint: NSPoint?
-    private var dragInProgress = false
-    private var dragCancelled = false
-    private var sourceWindowFrame: NSRect?
+    var preview: Binding<TabDragPreview?>?
+    private struct Gesture {
+        var preview: TabDragPreview
+        let down: NSPoint
+        let grab: NSPoint
+        var point: NSPoint
+        var panel: TabDragPanel?
+    }
+    private var gesture: Gesture?
     private var eventMonitor: Any?
-    private var hasPushedDragCursor = false
+    private var trackingTask: Task<Void, Never>?
     private var fileDropDestination: FileDragDestination?
     private var fileDropBinding: FileDropBinding?
     private var isFileDropHighlighted = false
@@ -225,7 +295,7 @@ final class TabDragButton: PointerHoverButton {
     override func concludeDragOperation(_ sender: (any NSDraggingInfo)?) { clearFileDrop() }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow !== window { dismissContextMenu() }
+        if newWindow !== window { dismissContextMenu(); endPointerTracking() }
         if newWindow == nil { clearFileDrop() }
         super.viewWillMove(toWindow: newWindow)
     }
@@ -280,12 +350,8 @@ final class TabDragButton: PointerHoverButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if pointerHover.isHovered, isEnabled, !dragInProgress {
+        if pointerHover.isHovered, isEnabled, gesture?.panel == nil {
             ExplorerHoverPalette.drawControl(in: bounds.insetBy(dx: 1, dy: 2))
-        }
-        if dragInProgress {
-            NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 2), xRadius: 4.pt, yRadius: 4.pt).fill()
         }
         if isFileDropHighlighted {
             NSColor.controlAccentColor.setStroke()
@@ -316,51 +382,117 @@ final class TabDragButton: PointerHoverButton {
     override func mouseDown(with event: NSEvent) {
         clearFileDrop()
         endPointerTracking()
-        dragCancelled = false
         if event.modifierFlags.contains(.control) {
             showContextMenu(at: convert(event.locationInWindow, from: nil), keyboard: false)
             return
         }
-        window?.makeFirstResponder(self)
-        store?.activateTab(tabID)
-        mouseDownPoint = convert(event.locationInWindow, from: nil)
-        sourceWindowFrame = window?.frame
-        // Keep cancellation active even if another responder consumes Escape.
+        guard let window, let store else { return }
+        window.makeFirstResponder(self)
+        guard store.canDetachTab(tabID), let index = store.tabs.firstIndex(where: { $0.id == tabID }) else {
+            store.activateTab(tabID)
+            return
+        }
+        let point = event.locationInWindow
+        let pressed = TabDragPreview(order: store.tabs.map(\.id), source: index)
+        gesture = Gesture(preview: pressed, down: point, grab: convert(point, from: nil), point: point)
+        preview?.wrappedValue = pressed
+        store.activateTab(tabID)
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] incoming in
-            if incoming.keyCode == 53 { self?.cancelPointerGesture() }
-            return incoming
+            guard incoming.keyCode == 53, let self, self.gesture != nil else { return incoming }
+            self.endPointerTracking()
+            return nil
+        }
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(lostFocus), name: NSWindow.didResignKeyNotification, object: window)
+        center.addObserver(self, selector: #selector(lostFocus), name: NSApplication.didResignActiveNotification, object: nil)
+        // Continue scrolling while held still. Allow a queued mouse-up to arrive
+        // before treating a missing button as a lost gesture.
+        trackingTask = Task { [weak self] in
+            var released = false
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+                guard let self, let drag = self.gesture else { return }
+                if NSEvent.pressedMouseButtons & 1 == 0 {
+                    if released { self.endPointerTracking(); return }
+                    released = true
+                } else {
+                    released = false
+                    if drag.panel != nil { self.updateDrag(at: drag.point, scroll: true) }
+                }
+            }
         }
     }
 
+    @objc private func lostFocus(_ notification: Notification) { endPointerTracking() }
+
     override func mouseDragged(with event: NSEvent) {
-        guard !dragCancelled, let origin = mouseDownPoint, let store,
-              store.canDetachTab(tabID) else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        // Six AppKit points is the explicit Mac product policy, not a Windows measurement.
-        guard dragInProgress || hypot(point.x - origin.x, point.y - origin.y) >= 6 else { return }
-        if !dragInProgress {
-            dragInProgress = true
+        guard let drag = gesture else { return }
+        let point = event.locationInWindow
+        // Six window points avoids mistaking a click or scroll for a drag.
+        guard drag.panel != nil || hypot(point.x - drag.down.x, point.y - drag.down.y) >= 6 else { return }
+        updateDrag(at: point, scroll: false)
+    }
+
+    private func target(at point: NSPoint, drag: Gesture) -> TabDragPreview.Target? {
+        guard let store, let window, store.activeTabID == drag.preview.id,
+              store.canDetachTab(tabID), store.tabs.elementsEqual(drag.preview.order, by: { $0.id == $1 }) else { return nil }
+        let local = convert(point, from: nil)
+        // Native tolerance for a slightly diagonal reorder, including the top padding.
+        let row = bounds.insetBy(dx: 0, dy: -12.pt)
+        let inRow = window.frame.contains(window.convertPoint(toScreen: point))
+            && local.y >= row.minY && local.y <= row.maxY
+        return drag.preview.destination(displacement: local.x - drag.grab.x, inRow: inRow)
+    }
+
+    private func updateDrag(at point: NSPoint, scroll: Bool) {
+        guard var drag = gesture, let window, let store, var next = target(at: point, drag: drag) else {
+            endPointerTracking()
+            return
+        }
+        if scroll, case .slot = next, let clip = enclosingScrollView?.contentView {
+            let x = clip.convert(point, from: nil).x
+            let step: CGFloat = x < clip.bounds.minX + 26.pt ? -20.pt : x > clip.bounds.maxX - 26.pt ? 20.pt : 0
+            if step != 0 {
+                let shifted = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: step, dy: 0))
+                clip.scroll(to: shifted.origin)
+                next = target(at: point, drag: drag) ?? next
+            }
+        }
+        let panel = drag.panel ?? TabDragPanel()
+        let detaching = next == .newWindow
+        if drag.panel == nil || detaching != (drag.preview.target == .newWindow) {
+            panel.showTab(store.activeTab, detaching: detaching)
+        }
+        let position = window.convertPoint(toScreen: point)
+        let grabY = isFlipped ? bounds.height - drag.grab.y : drag.grab.y
+        panel.setFrameOrigin(NSPoint(x: position.x - drag.grab.x, y: position.y - grabY))
+        if drag.panel == nil {
+            panel.orderFront(nil)
             NSCursor.closedHand.push()
-            hasPushedDragCursor = true
-            needsDisplay = true
         }
         NSCursor.closedHand.set()
+        drag.point = point
+        drag.panel = panel
+        drag.preview.target = next
+        gesture = drag
+        if preview?.wrappedValue != drag.preview { preview?.wrappedValue = drag.preview }
     }
 
     override func mouseUp(with event: NSEvent) {
-        let didDrag = dragInProgress
-        let cancelled = dragCancelled
-        let sourceFrame = sourceWindowFrame
-        let releasePoint = window?.convertToScreen(NSRect(origin: event.locationInWindow, size: .zero)).origin
+        guard let drag = gesture else { return }
+        let destination = target(at: event.locationInWindow, drag: drag)
+        let screenPoint = window?.convertPoint(toScreen: event.locationInWindow)
         endPointerTracking()
-        guard didDrag, let sourceFrame, let releasePoint, store?.canDetachTab(tabID) == true,
-              TabDetachDecision.shouldDetach(didRelease: true, cancelled: cancelled,
-                                             releasePoint: releasePoint, sourceFrame: sourceFrame) else { return }
-        store?.detachTab(tabID, at: releasePoint)
+        guard drag.panel != nil else { return }
+        switch destination {
+        case .slot(let index): store?.moveTab(drag.preview.id, to: index)
+        case .newWindow: store?.detachTab(drag.preview.id, at: screenPoint)
+        default: break
+        }
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 && mouseDownPoint != nil { cancelPointerGesture(); return }
+        if event.keyCode == 53 && gesture != nil { endPointerTracking(); return }
         if event.keyCode == 109 && event.modifierFlags.contains(.shift) {
             showKeyboardContextMenu()
             return
@@ -373,7 +505,7 @@ final class TabDragButton: PointerHoverButton {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if mouseDownPoint != nil { cancelPointerGesture() }
+        if gesture != nil { endPointerTracking() }
         else { super.cancelOperation(sender) }
     }
 
@@ -388,14 +520,6 @@ final class TabDragButton: PointerHoverButton {
 
     override func accessibilityPerformShowMenu() -> Bool { showKeyboardContextMenu() }
 
-    private func cancelPointerGesture() {
-        guard mouseDownPoint != nil else { return }
-        dragCancelled = true
-        dragInProgress = false
-        restoreCursor()
-        needsDisplay = true
-    }
-
     func endEventMonitoring() {
         dismissContextMenu()
         endPointerTracking()
@@ -403,17 +527,20 @@ final class TabDragButton: PointerHoverButton {
     }
 
     private func endPointerTracking() {
+        guard let drag = gesture else { return }
+        gesture = nil
+        trackingTask?.cancel()
+        trackingTask = nil
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+        NotificationCenter.default.removeObserver(self, name: NSApplication.didResignActiveNotification, object: nil)
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
         eventMonitor = nil
-        dragInProgress = false
-        mouseDownPoint = nil
-        sourceWindowFrame = nil
-        restoreCursor()
+        if let panel = drag.panel {
+            panel.orderOut(nil)
+            NSCursor.pop()
+        }
+        if preview?.wrappedValue?.id == drag.preview.id { preview?.wrappedValue = nil }
         needsDisplay = true
-    }
-
-    private func restoreCursor() {
-        if hasPushedDragCursor { NSCursor.pop(); hasPushedDragCursor = false }
     }
 
     @discardableResult

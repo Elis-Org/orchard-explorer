@@ -68,6 +68,58 @@ private final class TabGestureHarness {
 @MainActor
 final class TabGestureTests {
     @Test
+    func horizontalDragsMoveTheLiveTabInBothDirections() throws {
+        let h = TabGestureHarness()
+        defer { h.close() }
+        let ids = h.store.tabs.map(\.id)
+        h.store.activateTab(ids[0])
+        h.button.setFrameOrigin(NSPoint(x: 380, y: 225))
+        let right = NSPoint(x: 410, y: 240)
+        h.button.mouseDown(with: try h.mouse(.leftMouseDown, at: right))
+        h.button.mouseDragged(with: try h.mouse(.leftMouseDragged, at: h.downPoint))
+        h.store.tabs[1].pageFilter = "changed during drag"
+        #expect(h.store.tabs.map(\.id) == ids)
+        h.button.mouseUp(with: try h.mouse(.leftMouseUp, at: h.downPoint))
+        #expect(h.store.tabs.map(\.id) == Array(ids.reversed()))
+        #expect(h.store.activeTabID == ids[1])
+        #expect(h.store.activeTab.pageFilter == "changed during drag")
+
+        h.button.setFrameOrigin(NSPoint(x: 20, y: 225))
+        h.button.mouseDown(with: try h.mouse(.leftMouseDown, at: h.downPoint))
+        h.button.mouseDragged(with: try h.mouse(.leftMouseDragged, at: h.outsidePoint))
+        h.button.mouseUp(with: try h.mouse(.leftMouseUp, at: right))
+        #expect(h.store.tabs.map(\.id) == ids)
+        #expect(h.transferredIDs.isEmpty)
+    }
+
+    @Test
+    func draggingDownIntoContentDetaches() throws {
+        let h = TabGestureHarness()
+        defer { h.close() }
+        let content = NSPoint(x: 140, y: 75)
+        h.button.mouseDown(with: try h.mouse(.leftMouseDown, at: h.downPoint))
+        h.button.mouseDragged(with: try h.mouse(.leftMouseDragged, at: content))
+        h.button.mouseUp(with: try h.mouse(.leftMouseUp, at: content))
+        #expect(h.transferredIDs == [h.draggedTabID])
+    }
+
+    @Test(arguments: ["order", "owner", "teardown", "sole"])
+    func invalidatedGestureCannotTransfer(_ change: String) throws {
+        let h = TabGestureHarness()
+        defer { h.close() }
+        h.button.mouseDown(with: try h.mouse(.leftMouseDown, at: h.downPoint))
+        h.button.mouseDragged(with: try h.mouse(.leftMouseDragged, at: h.outsidePoint))
+        switch change {
+        case "order": h.store.tabs.reverse()
+        case "owner": h.button.tabID = h.store.tabs[0].id
+        case "teardown": h.button.endEventMonitoring()
+        default: h.store.closeOtherTabs(h.draggedTabID)
+        }
+        h.button.mouseUp(with: try h.mouse(.leftMouseUp, at: h.outsidePoint))
+        #expect(h.transferredIDs.isEmpty)
+    }
+
+    @Test
     func longTitleStaysInsideItsTabAndLeavesCloseTargetsClear() async throws {
         _ = NSApplication.shared
         let root = URL(fileURLWithPath: "/tmp/Left", isDirectory: true)
